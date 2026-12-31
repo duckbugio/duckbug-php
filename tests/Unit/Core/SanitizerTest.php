@@ -157,6 +157,104 @@ final class SanitizerTest extends TestCase
             '{"dsn":"postgres://admin:***@db.internal:5432/app","email":"alice@example.com"}',
             $sanitizer->sanitizeString('{"dsn":"postgres://admin:supersecret@db.internal:5432/app","email":"alice@example.com"}')
         );
+        self::assertSame(
+            '{"X-Api-Key": "***", "X-Auth-Token": "***", "Set-Cookie": "***"}',
+            $sanitizer->sanitizeString('{"X-Api-Key": "sk_live_123", "X-Auth-Token": "tok_secret", "Set-Cookie": "session_id=abc123; HttpOnly"}')
+        );
+        self::assertSame(
+            "['X-Api-Key' => '***', 'X-Auth-Token' => '***']",
+            $sanitizer->sanitizeString("['X-Api-Key' => 'sk_live_123', 'X-Auth-Token' => 'tok_secret']")
+        );
+    }
+
+    public function testSanitizeStringMasksQuotedSensitiveHeaderNamesWithoutSensitiveFields(): void
+    {
+        $sanitizer = new Sanitizer([], ['authorization', 'cookie', 'set-cookie', 'x-api-key', 'x-auth-token']);
+
+        self::assertSame(
+            '{"Authorization": "***", "Cookie": "***", "Set-Cookie": "***", "X-Api-Key": "***", "X-Auth-Token": "***", "user": "alice"}',
+            $sanitizer->sanitizeString('{"Authorization": "Bearer eyJ.payload.sig", "Cookie": "session_id=abc123", "Set-Cookie": "session_id=abc123; HttpOnly", "X-Api-Key": "sk_live_123", "X-Auth-Token": "tok_secret", "user": "alice"}')
+        );
+        self::assertSame(
+            "['Authorization' => '***', 'Cookie' => '***', 'X-Api-Key' => '***']",
+            $sanitizer->sanitizeString("['Authorization' => 'Bearer eyJ.payload.sig', 'Cookie' => 'session_id=abc123', 'X-Api-Key' => 'sk_live_123']")
+        );
+    }
+
+    public function testSanitizeStringMasksJsonEscapedQuotedValuesAndPreservesValidJson(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'api_key']);
+
+        $cases = [
+            [
+                ['sql' => 'SELECT * FROM users WHERE password="super_secret"'],
+                ['sql' => 'SELECT * FROM users WHERE password="***"'],
+            ],
+            [
+                ['sql' => 'SELECT * FROM users WHERE password="my\\"secret"'],
+                ['sql' => 'SELECT * FROM users WHERE password="***"'],
+            ],
+            [
+                ['sql' => 'SELECT * FROM users WHERE password="secret\\\\"'],
+                ['sql' => 'SELECT * FROM users WHERE password="***"'],
+            ],
+            [
+                ['header' => 'X-Api-Key: "sk_123"'],
+                ['header' => 'X-Api-Key: "***"'],
+            ],
+            [
+                ['message' => 'Failed with password: "my-secret"'],
+                ['message' => 'Failed with password: "***"'],
+            ],
+            [
+                ['header' => 'Set-Cookie: "my_secret"'],
+                ['header' => 'Set-Cookie: ***'],
+            ],
+        ];
+
+        foreach ($cases as $case) {
+            $encoded = json_encode($case[0]);
+            self::assertIsString($encoded);
+
+            $sanitized = $sanitizer->sanitizeString($encoded);
+            $expected = json_encode($case[1]);
+            self::assertIsString($expected);
+
+            self::assertSame($expected, $sanitized);
+            self::assertSame($case[1], json_decode($sanitized, true));
+        }
+    }
+
+    public function testSanitizeStringMasksEscapedUrlPasswordsFromJsonEncode(): void
+    {
+        $sanitizer = new Sanitizer(['password']);
+
+        $postgresJson = json_encode([
+            'dsn' => 'postgres://admin:supersecret@db.internal:5432/app',
+            'email' => 'alice@example.com',
+        ]);
+        self::assertIsString($postgresJson);
+        self::assertStringContainsString(':\\/\\/', $postgresJson);
+
+        $sanitizedPostgres = $sanitizer->sanitizeString($postgresJson);
+        self::assertSame(
+            '{"dsn":"postgres:\/\/admin:***@db.internal:5432\/app","email":"alice@example.com"}',
+            $sanitizedPostgres
+        );
+        self::assertSame(
+            [
+                'dsn' => 'postgres://admin:***@db.internal:5432/app',
+                'email' => 'alice@example.com',
+            ],
+            json_decode($sanitizedPostgres, true)
+        );
+
+        $redisJson = json_encode(['dsn' => 'redis://:redis_secret@cache.internal:6379/0']);
+        self::assertIsString($redisJson);
+        self::assertSame(
+            '{"dsn":"redis:\/\/:***@cache.internal:6379\/0"}',
+            $sanitizer->sanitizeString($redisJson)
+        );
     }
 
     public function testSanitizeStringDoesNotCorruptNaturalProseOrComparisons(): void
@@ -178,6 +276,9 @@ final class SanitizerTest extends TestCase
             'https://example.com:8443?email=alice@example.com',
             'https://example.com?time=12:30&email=alice@example.com',
             '(https://example.com:8443), contact: alice@example.com',
+            '{"url":"https:\/\/example.com:8443\/users\/alice@example.com"}',
+            '{"url":"https:\/\/example.com:8443","email":"alice@example.com"}',
+            '{"url":"https:\/\/example.com\/users\/alice@example.com"}',
         ];
 
         foreach ($messages as $message) {

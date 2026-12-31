@@ -10,11 +10,11 @@ use Throwable;
 final class Sanitizer
 {
     private const MAX_DEPTH = 32;
-    private const QUOTED_VALUE_PATTERN = '"[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"|\'[^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+\'';
+    private const QUOTED_VALUE_PATTERN = '"[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"|\'[^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+\'|\\\\"[^"\\\\\r\n]*+(?:(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\\\\\|\\\\[^"\\\\\r\n])[^"\\\\\r\n]*+)*+\\\\"';
     private const COOKIE_VALUE_PATTERN = '(?:"[^"\\\\\r\n;]*+(?:\\\\[^\r\n][^"\\\\\r\n;]*+)*+"|\\\\"[^"\\\\\r\n;]*+\\\\"|[^\s;,\r\n\'")}\]]*+)';
     private const AUTH_PARAM_VALUE_PATTERN = '(?:"[^"\\\\\r\n]*+(?:\\\\[^\r\n][^"\\\\\r\n]*+)*+"|\\\\"(?:[^"\\\\\r\n]++|\\\\(?!"))*+\\\\"|[^\s,;\r\n\'")}\]]++)';
     private const URL_PASSWORD_PATTERN = '/([a-z][a-z0-9+.-]*:\/\/[^\/\s?#:@]*:)([^\/\s?#@]+)(@)/i';
-    private const EMBEDDED_URL_PASSWORD_PATTERN = '/([a-z][a-z0-9+.-]*:\/\/[^\/\s?#:@"\',;)}\]<>]*:)([^\/\s?#@"\',;)}\]<>]+)(@)/i';
+    private const EMBEDDED_URL_PASSWORD_PATTERN = '/([a-z][a-z0-9+.-]*:(?:\/\/|\\\\\\/\\\\\\/)[^\/\\\\\s?#:@"\',;)}\]<>]*:)([^\/\\\\\s?#@"\',;)}\]<>]+)(@)/i';
 
     /** @var string[] */
     private $sensitiveFields;
@@ -27,6 +27,9 @@ final class Sanitizer
 
     /** @var string|null */
     private $fieldPattern;
+
+    /** @var string|null */
+    private $quotedFieldPattern;
 
     /** @var string|null */
     private $hyphenatedHeaderPattern;
@@ -56,6 +59,9 @@ final class Sanitizer
         $this->sensitiveHeaderNames = $this->normalizeFieldNames($sensitiveHeaderNames);
         $this->mask = $mask;
         $this->fieldPattern = $this->buildAlternationPattern($this->sensitiveFields);
+        $this->quotedFieldPattern = $this->buildAlternationPattern(
+            array_values(array_unique(array_merge($this->sensitiveFields, $this->sensitiveHeaderNames)))
+        );
         $this->hyphenatedHeaderPattern = $this->buildAlternationPattern(
             $this->collectHyphenatedHeaders($this->sensitiveFields, $this->sensitiveHeaderNames)
         );
@@ -213,7 +219,11 @@ final class Sanitizer
             return $value;
         }
 
-        if ($this->maskUrlPassword && strpos($value, '://') !== false && strpos($value, '@') !== false) {
+        if (
+            $this->maskUrlPassword
+            && (strpos($value, '://') !== false || strpos($value, ':\\/\\/') !== false)
+            && strpos($value, '@') !== false
+        ) {
             $value = $this->replacePattern(
                 self::EMBEDDED_URL_PASSWORD_PATTERN,
                 function (array $matches): string {
@@ -223,15 +233,17 @@ final class Sanitizer
             );
         }
 
-        if ($this->fieldPattern !== null) {
+        if ($this->quotedFieldPattern !== null) {
             $value = $this->replacePattern(
-                '/((["\'])(?:' . $this->fieldPattern . ')\2\s*(?::|=>)\s*)(' . self::QUOTED_VALUE_PATTERN . '|[^\s,;\[\]{}]+)/i',
+                '/((["\'])(?:' . $this->quotedFieldPattern . ')\2\s*(?::|=>)\s*)(' . self::QUOTED_VALUE_PATTERN . '|[^\s,;\[\]{}]+)/i',
                 function (array $matches): string {
                     return $matches[1] . $this->maskFormattedValue($matches[3]);
                 },
                 $value
             );
+        }
 
+        if ($this->fieldPattern !== null) {
             $value = $this->replacePattern(
                 '/((?<![a-zA-Z0-9_-])(?:' . $this->fieldPattern . ')\s*:\s*)(' . self::QUOTED_VALUE_PATTERN . ')/i',
                 function (array $matches): string {
@@ -470,6 +482,14 @@ final class Sanitizer
 
     private function maskFormattedValue(string $matchedValue): string
     {
+        if (
+            \strlen($matchedValue) >= 4
+            && substr($matchedValue, 0, 2) === '\\"'
+            && substr($matchedValue, -2) === '\\"'
+        ) {
+            return '\\"' . $this->mask . '\\"';
+        }
+
         if (\strlen($matchedValue) >= 2) {
             $first = $matchedValue[0];
             $last = $matchedValue[\strlen($matchedValue) - 1];
