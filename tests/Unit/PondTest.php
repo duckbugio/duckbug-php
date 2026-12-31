@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DuckBug\Tests\Unit;
 
 use DuckBug\Pond;
+use Nyholm\Psr7\Factory\Psr17Factory;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 
@@ -181,5 +182,48 @@ final class PondTest extends TestCase
         $result = $method->invoke($this->context, $data);
 
         self::assertSame('test@example.com', $result['email']);
+    }
+
+    public function testGetBodyParamsIgnoresJsonArrayBody(): void
+    {
+        $factory = new Psr17Factory();
+        $request = $factory->createServerRequest('POST', 'https://example.com/test')
+            ->withHeader('Content-Type', 'application/json')
+            ->withBody($factory->createStream('[1,2]'));
+
+        $this->context->setRequest($request);
+
+        self::assertNull($this->context->getBodyParams());
+    }
+
+    public function testGetBodyParamsIgnoresSequentialNumericKeyJsonObject(): void
+    {
+        $factory = new Psr17Factory();
+        $request = $factory->createServerRequest('POST', 'https://example.com/test')
+            ->withHeader('Content-Type', 'application/json')
+            ->withBody($factory->createStream('{"0":"first","1":"second"}'));
+
+        $this->context->setRequest($request);
+
+        self::assertNull($this->context->getBodyParams());
+    }
+
+    public function testGetBodyParamsKeepsJsonObjectAndMasksSensitiveFields(): void
+    {
+        $factory = new Psr17Factory();
+        $request = $factory->createServerRequest('POST', 'https://example.com/test')
+            ->withHeader('Content-Type', 'application/json')
+            ->withBody($factory->createStream('{"a":1,"password":"secret","items":[1,2]}'));
+
+        $this->context->setRequest($request);
+
+        self::assertSame(
+            [
+                'a' => 1,
+                'password' => '***',
+                'items' => [1, 2],
+            ],
+            $this->context->getBodyParams()
+        );
     }
 }

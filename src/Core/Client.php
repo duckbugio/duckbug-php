@@ -344,10 +344,9 @@ final class Client implements LoggerInterface
         bool $handled,
         string $mechanism
     ): array {
-        $sanitizer = $this->pond->getSanitizer();
         $payload = $this->buildBasePayload($context);
         $payload['time'] = $this->getMicroTime();
-        $payload['message'] = $sanitizer->sanitizeString($exception->getMessage());
+        $payload['message'] = $this->resolveErrorMessage($exception);
         $payload['file'] = $exception->getFile();
         $payload['line'] = $exception->getLine();
         $payload['stacktrace'] = $this->extractFrames($exception);
@@ -533,6 +532,13 @@ final class Client implements LoggerInterface
         }
 
         return $frames;
+    }
+
+    private function resolveErrorMessage(Throwable $exception): string
+    {
+        $message = $this->pond->getSanitizer()->sanitizeString($exception->getMessage());
+
+        return trim($message) !== '' ? $message : \get_class($exception);
     }
 
     private function formatThrowable(Throwable $exception): string
@@ -786,10 +792,12 @@ final class Client implements LoggerInterface
             case 'INFO':
             case 'NOTICE':
                 return 'INFO';
+            case 'WARN':
             case 'WARNING':
                 return 'WARN';
             case 'ERROR':
                 return 'ERROR';
+            case 'FATAL':
             case 'CRITICAL':
             case 'ALERT':
             case 'EMERGENCY':
@@ -810,10 +818,13 @@ final class Client implements LoggerInterface
                 return $setup->enabledInfo;
             case 'NOTICE':
                 return $setup->enabledNotice;
+            case 'WARN':
             case 'WARNING':
                 return $setup->enabledWarning;
             case 'ERROR':
                 return $setup->enabledError;
+            case 'FATAL':
+                return $setup->enabledCritical || $setup->enabledAlert || $setup->enabledEmergency;
             case 'CRITICAL':
                 return $setup->enabledCritical;
             case 'ALERT':

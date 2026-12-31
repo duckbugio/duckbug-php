@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DuckBug\HttpClient;
 
+use JsonSerializable;
+
 final class HttpClient implements HttpClientInterface
 {
     private const STATUS_REQUEST_TIMEOUT = 408;
@@ -50,7 +52,7 @@ final class HttpClient implements HttpClientInterface
 
     private function request(string $url, array $payload): TransportResult
     {
-        $body = json_encode($payload);
+        $body = self::encodePayload($payload);
         if ($body === false) {
             return new TransportResult(0, '', 'Failed to encode request payload', 1);
         }
@@ -177,5 +179,132 @@ final class HttpClient implements HttpClientInterface
         }
 
         return $statusCode >= self::STATUS_SERVER_ERROR_MIN;
+    }
+
+    /**
+     * @param array<array-key, mixed> $payload
+     * @return false|string
+     */
+    private static function encodePayload(array $payload)
+    {
+        if (\defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+            return json_encode($payload, (int)\constant('JSON_INVALID_UTF8_SUBSTITUTE'));
+        }
+
+        $body = json_encode($payload);
+        if ($body !== false || json_last_error() !== JSON_ERROR_UTF8) {
+            return $body;
+        }
+
+        return json_encode(self::sanitizeUtf8($payload));
+    }
+
+    /**
+     * @param array<array-key, mixed> $payload
+     * @return array<array-key, mixed>
+     */
+    private static function sanitizeUtf8(array $payload): array
+    {
+        if (!\function_exists('mb_convert_encoding') || !\function_exists('mb_substitute_character')) {
+            return self::sanitizeUtf8Array($payload, false);
+        }
+
+        $previous = mb_substitute_character();
+        /** @psalm-suppress UnusedFunctionCall */
+        mb_substitute_character(0xFFFD);
+
+        try {
+            return self::sanitizeUtf8Array($payload, true);
+        } finally {
+            if (\is_int($previous) || \is_string($previous)) {
+                /** @psalm-suppress UnusedFunctionCall */
+                mb_substitute_character($previous);
+            }
+        }
+    }
+
+    /**
+     * @param array<array-key, mixed> $data
+     * @param array<string, bool> $visiting
+     * @return array<array-key, mixed>
+     */
+    private static function sanitizeUtf8Array(array $data, bool $useMbstring, array $visiting = []): array
+    {
+        $result = [];
+
+        /** @var mixed $value */
+        foreach ($data as $key => $value) {
+            $sanitizedKey = \is_string($key) ? self::sanitizeUtf8String($key, $useMbstring) : $key;
+
+            /** @psalm-suppress MixedAssignment */
+            $result[$sanitizedKey] = self::sanitizeUtf8Value($value, $useMbstring, $visiting);
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param mixed $value
+     * @param array<string, bool> $visiting
+     * @return mixed
+     */
+    private static function sanitizeUtf8Value($value, bool $useMbstring, array $visiting)
+    {
+        if (\is_string($value)) {
+            return self::sanitizeUtf8String($value, $useMbstring);
+        }
+
+        if (\is_array($value)) {
+            return self::sanitizeUtf8Array($value, $useMbstring, $visiting);
+        }
+
+        if (\is_object($value)) {
+            return self::sanitizeUtf8Object($value, $useMbstring, $visiting);
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param object $value
+     * @param array<string, bool> $visiting
+     * @return mixed
+     */
+    private static function sanitizeUtf8Object($value, bool $useMbstring, array $visiting)
+    {
+        $hash = spl_object_hash($value);
+        if (isset($visiting[$hash])) {
+            return $value;
+        }
+
+        $visiting[$hash] = true;
+
+        if ($value instanceof JsonSerializable) {
+            return self::sanitizeUtf8Value($value->jsonSerialize(), $useMbstring, $visiting);
+        }
+
+        return (object)self::sanitizeUtf8Array(get_object_vars($value), $useMbstring, $visiting);
+    }
+
+    private static function sanitizeUtf8String(string $value, bool $useMbstring): string
+    {
+        if (preg_match('//u', $value) === 1) {
+            return $value;
+        }
+
+        if ($useMbstring) {
+            $converted = mb_convert_encoding($value, 'UTF-8', 'UTF-8');
+            if (\is_string($converted) && preg_match('//u', $converted) === 1) {
+                return $converted;
+            }
+        }
+
+        $replaced = preg_replace(
+            '/(?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})(*SKIP)(*FAIL)|./s',
+            "\xEF\xBF\xBD",
+            $value
+        );
+
+        return \is_string($replaced) ? $replaced : '';
     }
 }
