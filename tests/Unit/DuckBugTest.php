@@ -352,12 +352,12 @@ final class DuckBugTest extends TestCase
         );
 
         $traceString = $errorEvent->getStacktraceAsString();
-        self::assertNotContains('super-secret-pass', $traceString);
-        self::assertNotContains('123-45-6789', $traceString);
-        self::assertNotContains('tok_secret', $traceString);
-        self::assertContains("'alice'", $traceString);
-        self::assertContains('throwWithSensitiveArgs(', $traceString);
-        self::assertContains('***', $traceString);
+        self::assertStringNotContainsString('super-secret-pass', $traceString);
+        self::assertStringNotContainsString('123-45-6789', $traceString);
+        self::assertStringNotContainsString('tok_secret', $traceString);
+        self::assertStringContainsString("'alice'", $traceString);
+        self::assertStringContainsString('throwWithSensitiveArgs(', $traceString);
+        self::assertStringContainsString('***', $traceString);
     }
 
     public function testSensitiveFieldsSanitizeCaptureErrorLogsAndTransactions(): void
