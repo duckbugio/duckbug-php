@@ -72,6 +72,72 @@ final class PondTest extends TestCase
         }
     }
 
+    public function testGetUrlMasksPasswordAndTokenInQueryAndFragment(): void
+    {
+        $factory = new Psr17Factory();
+        $request = $factory->createServerRequest(
+            'GET',
+            'https://example.com/reset?password=url-pass-secret&token=url-tok-secret&redirect=https://app.example.com/cb?token=nested-url-tok&page=2#token=frag-url-tok&password=frag-url-pass'
+        );
+
+        $pond = Pond::ripple();
+        $pond->setRequest($request);
+
+        try {
+            $url = $pond->getUrl();
+            self::assertSame(
+                'https://example.com/reset?password=***&token=***&redirect=https://app.example.com/cb?token=***&page=2#token=***&password=***',
+                $url
+            );
+            self::assertIsString($url);
+            self::assertStringNotContainsString('url-pass-secret', $url);
+            self::assertStringNotContainsString('url-tok-secret', $url);
+            self::assertStringNotContainsString('nested-url-tok', $url);
+            self::assertStringNotContainsString('frag-url-tok', $url);
+            self::assertStringNotContainsString('frag-url-pass', $url);
+        } finally {
+            $pond->clearRequest();
+        }
+    }
+
+    public function testGetUrlAndQueryParamsMaskPercentEncodedNestedUrls(): void
+    {
+        $factory = new Psr17Factory();
+        $redirect = 'https://app.example.com/cb?token=nested-url-tok&password=nested-url-pass';
+        $request = $factory->createServerRequest(
+            'GET',
+            'https://example.com/login?redirect=' . rawurlencode($redirect) . '&page=2'
+        )->withQueryParams([
+            'redirect' => $redirect,
+            'page' => '2',
+        ]);
+
+        $pond = Pond::ripple();
+        $pond->setRequest($request);
+
+        try {
+            $url = $pond->getUrl();
+            $queryParams = $pond->getQueryParams();
+
+            self::assertSame(
+                'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3D%2A%2A%2A%26password%3D%2A%2A%2A&page=2',
+                $url
+            );
+            self::assertIsString($url);
+            self::assertStringNotContainsString('nested-url-tok', $url);
+            self::assertStringNotContainsString('nested-url-pass', $url);
+            self::assertSame(
+                [
+                    'redirect' => 'https://app.example.com/cb?token=***&password=***',
+                    'page' => '2',
+                ],
+                $queryParams
+            );
+        } finally {
+            $pond->clearRequest();
+        }
+    }
+
     public function testGetHeaders(): void
     {
         $headers = $this->context->getHeaders();
