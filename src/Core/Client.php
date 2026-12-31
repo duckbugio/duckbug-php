@@ -8,6 +8,8 @@ use DuckBug\Pond;
 use ErrorException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LoggerTrait;
+use ReflectionFunction;
+use ReflectionMethod;
 use Throwable;
 
 final class Client implements LoggerInterface
@@ -204,12 +206,13 @@ final class Client implements LoggerInterface
         bool $handled = true,
         string $mechanism = 'manual'
     ): void {
+        $sanitizedContext = $this->pond->getSanitizer()->sanitizeContext($context);
         $event = new ErrorEvent(
             $exception,
-            $context,
+            $sanitizedContext,
             $handled,
             $mechanism,
-            $this->buildErrorPayload($exception, $context, $handled, $mechanism)
+            $this->buildErrorPayload($exception, $sanitizedContext, $handled, $mechanism)
         );
 
         foreach ($this->setups as $setup) {
@@ -247,11 +250,15 @@ final class Client implements LoggerInterface
             return;
         }
 
+        $sanitizer = $this->pond->getSanitizer();
+        $sanitizedMessage = $sanitizer->sanitizeString($message);
+        $sanitizedContext = $sanitizer->sanitizeContext($context);
+
         $event = new LogEvent(
             $normalizedLevel,
-            $message,
-            $context,
-            $this->buildLogPayload($normalizedLevel, $message, $context)
+            $sanitizedMessage,
+            $sanitizedContext,
+            $this->buildLogPayload($normalizedLevel, $sanitizedMessage, $sanitizedContext)
         );
 
         foreach ($this->setups as $setup) {
@@ -337,9 +344,10 @@ final class Client implements LoggerInterface
         bool $handled,
         string $mechanism
     ): array {
+        $sanitizer = $this->pond->getSanitizer();
         $payload = $this->buildBasePayload($context);
         $payload['time'] = $this->getMicroTime();
-        $payload['message'] = $exception->getMessage();
+        $payload['message'] = $sanitizer->sanitizeString($exception->getMessage());
         $payload['file'] = $exception->getFile();
         $payload['line'] = $exception->getLine();
         $payload['stacktrace'] = $this->extractFrames($exception);
@@ -358,8 +366,17 @@ final class Client implements LoggerInterface
      */
     private function buildBasePayload(array $context): array
     {
+        $sanitizer = $this->pond->getSanitizer();
         $metadata = $this->scope->toMetadata();
         $requestContext = $this->pond->getContext();
+        $mergedTags = $this->mergeTags(
+            /** @var array<string, string> $dTags */
+            $metadata['dTags'],
+            $context
+        );
+        $sanitizedTags = array_values(array_unique(array_map(static function (string $tag) use ($sanitizer): string {
+            return $sanitizer->sanitizeTag($tag);
+        }, $mergedTags)));
 
         return [
             'eventId' => self::generateEventId(),
@@ -374,16 +391,12 @@ final class Client implements LoggerInterface
             'traceId' => $metadata['traceId'],
             'spanId' => $metadata['spanId'],
             'fingerprint' => $metadata['fingerprint'],
-            'dTags' => $this->mergeTags(
-                /** @var array<string, string> $dTags */
-                $metadata['dTags'],
-                $context
-            ),
+            'dTags' => $sanitizedTags,
             'sdk' => $metadata['sdk'],
             'runtime' => $metadata['runtime'],
-            'breadcrumbs' => $metadata['breadcrumbs'],
-            'extra' => $metadata['extra'],
-            'user' => $metadata['user'],
+            'breadcrumbs' => $sanitizer->sanitizeListOfMaps($metadata['breadcrumbs']),
+            'extra' => $sanitizer->sanitizeContext($metadata['extra']),
+            'user' => $metadata['user'] !== null ? $sanitizer->sanitizeContext($metadata['user']) : null,
             'ip' => $requestContext['ip'],
             'url' => $requestContext['url'],
             'method' => $requestContext['method'],
@@ -402,20 +415,29 @@ final class Client implements LoggerInterface
      */
     private function buildTransactionPayload(Transaction $transaction): array
     {
+        $sanitizer = $this->pond->getSanitizer();
         $payload = $this->buildBasePayload([]);
         $endTimestampMs = $transaction->getEndTimestampMs();
         $spans = [];
 
         foreach ($transaction->getSpans() as $span) {
-            $spans[] = $span->toPayload();
+            $spanPayload = $span->toPayload();
+            if (isset($spanPayload['data']) && \is_array($spanPayload['data'])) {
+                /** @var array<string, mixed> $spanData */
+                $spanData = $spanPayload['data'];
+                $spanPayload['data'] = $sanitizer->sanitizeContext($spanData);
+            }
+            $spans[] = $spanPayload;
         }
+
+        $transactionContext = $transaction->getContext();
 
         $payload['traceId'] = $transaction->getTraceId();
         $payload['spanId'] = $transaction->getSpanId();
         $payload['transaction'] = $transaction->getName();
         $payload['op'] = $transaction->getOp();
         $payload['status'] = $transaction->getStatus();
-        $payload['context'] = $transaction->getContext();
+        $payload['context'] = $transactionContext !== null ? $sanitizer->sanitizeContext($transactionContext) : null;
         $payload['measurements'] = !empty($transaction->getMeasurements()) ? $transaction->getMeasurements() : null;
         $payload['spans'] = !empty($spans) ? $spans : null;
         $payload['startTime'] = $transaction->getStartTimestampMs();
@@ -430,9 +452,10 @@ final class Client implements LoggerInterface
      */
     private function buildThrowablePayload(Throwable $exception, bool $handled, string $mechanism): array
     {
+        $sanitizer = $this->pond->getSanitizer();
         $payload = [
             'type' => \get_class($exception),
-            'value' => $exception->getMessage(),
+            'value' => $sanitizer->sanitizeString($exception->getMessage()),
             'code' => $this->normalizeThrowableCode($exception),
             'handled' => $handled,
             'mechanism' => $mechanism,
@@ -452,12 +475,13 @@ final class Client implements LoggerInterface
      */
     private function buildThrowableCauses(?Throwable $exception): array
     {
+        $sanitizer = $this->pond->getSanitizer();
         $causes = [];
 
         while ($exception !== null) {
             $cause = [
                 'type' => \get_class($exception),
-                'value' => $exception->getMessage(),
+                'value' => $sanitizer->sanitizeString($exception->getMessage()),
                 'code' => $this->normalizeThrowableCode($exception),
                 'stacktrace' => $this->extractFrames($exception),
             ];
@@ -510,7 +534,154 @@ final class Client implements LoggerInterface
 
     private function formatThrowable(Throwable $exception): string
     {
-        return \get_class($exception) . ': ' . $exception->getMessage() . "\n" . $exception->getTraceAsString();
+        $sanitizer = $this->pond->getSanitizer();
+        $lines = [
+            \get_class($exception) . ': ' . $sanitizer->sanitizeString($exception->getMessage()),
+        ];
+
+        $trace = $exception->getTrace();
+        $index = 0;
+
+        foreach ($trace as $frame) {
+            $location = isset($frame['file'])
+                ? $frame['file'] . '(' . ($frame['line'] ?? 0) . ')'
+                : '[internal function]';
+
+            $class = $frame['class'] ?? '';
+            $type = $frame['type'] ?? '';
+            $function = $frame['function'] ?? '';
+            $args = isset($frame['args'])
+                ? $this->formatTraceArguments($frame, $frame['args'], $sanitizer)
+                : '';
+
+            $lines[] = sprintf('#%d %s: %s%s%s(%s)', $index, $location, $class, $type, $function, $args);
+            ++$index;
+        }
+
+        $lines[] = sprintf('#%d {main}', $index);
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param array<string, mixed> $frame
+     * @param array<array-key, mixed> $args
+     */
+    private function formatTraceArguments(array $frame, array $args, Sanitizer $sanitizer): string
+    {
+        if (empty($args)) {
+            return '';
+        }
+
+        $parameters = $this->resolveFrameParameters($frame);
+        $formatted = [];
+        $argIndex = 0;
+
+        /** @var mixed $arg */
+        foreach ($args as $arg) {
+            $parameterName = $parameters['names'][$argIndex] ?? null;
+            if ($parameterName === null && $parameters['variadicIndex'] !== null && $argIndex >= $parameters['variadicIndex']) {
+                $parameterName = $parameters['variadicName'];
+            }
+
+            if ($parameterName !== null && $sanitizer->isSensitiveField($parameterName)) {
+                $formatted[] = $sanitizer->getMask();
+            } else {
+                $formatted[] = $this->formatTraceArgument($arg, $sanitizer);
+            }
+
+            ++$argIndex;
+        }
+
+        return implode(', ', $formatted);
+    }
+
+    /**
+     * @param array<string, mixed> $frame
+     * @return array{names: array<int, string>, variadicIndex: int|null, variadicName: string|null}
+     */
+    private function resolveFrameParameters(array $frame): array
+    {
+        $result = [
+            'names' => [],
+            'variadicIndex' => null,
+            'variadicName' => null,
+        ];
+
+        $function = isset($frame['function']) && \is_string($frame['function']) ? $frame['function'] : '';
+        if ($function === '' || strpos($function, '{closure}') !== false) {
+            return $result;
+        }
+
+        $class = isset($frame['class']) && \is_string($frame['class']) ? $frame['class'] : '';
+
+        try {
+            if ($class !== '') {
+                if (!class_exists($class, false) && !interface_exists($class, false)) {
+                    return $result;
+                }
+                $reflection = new ReflectionMethod($class, $function);
+            } else {
+                if (!\function_exists($function)) {
+                    return $result;
+                }
+                $reflection = new ReflectionFunction($function);
+            }
+
+            foreach ($reflection->getParameters() as $index => $parameter) {
+                $name = $parameter->getName();
+                $result['names'][$index] = $name;
+                if ($parameter->isVariadic()) {
+                    $result['variadicIndex'] = $index;
+                    $result['variadicName'] = $name;
+                }
+            }
+        } catch (Throwable $ignored) {
+            return $result;
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param mixed $arg
+     */
+    private function formatTraceArgument($arg, Sanitizer $sanitizer): string
+    {
+        if ($arg === null) {
+            return 'NULL';
+        }
+
+        if (\is_bool($arg)) {
+            return $arg ? 'true' : 'false';
+        }
+
+        if (\is_int($arg) || \is_float($arg)) {
+            return (string)$arg;
+        }
+
+        if (\is_array($arg)) {
+            return 'Array';
+        }
+
+        if (\is_object($arg)) {
+            return 'Object(' . \get_class($arg) . ')';
+        }
+
+        if (\is_resource($arg)) {
+            return 'Resource id #' . (int)$arg;
+        }
+
+        if (\is_string($arg)) {
+            $sanitized = $sanitizer->sanitizeString($arg);
+            if (mb_strlen($sanitized, 'UTF-8') > 15) {
+                $sanitized = mb_substr($sanitized, 0, 15, 'UTF-8') . '...';
+            }
+
+            return "'" . $sanitized . "'";
+        }
+
+        return \gettype($arg);
     }
 
     /** @return array<string, string> */
