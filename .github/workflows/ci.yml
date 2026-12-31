@@ -156,5 +156,6 @@ jobs:
         working-directory: ${{ matrix.package.path }}
 
       - name: Verify package autoload
-        run: php -r "require 'vendor/autoload.php'; exit(class_exists('${{ matrix.package.class }}') ? 0 : 1);"
+        run: |
+          php -r "require 'vendor/autoload.php'; exit(class_exists('${{ matrix.package.class }}') ? 0 : 1);"
         working-directory: ${{ matrix.package.path }}
