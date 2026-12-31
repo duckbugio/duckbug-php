@@ -100,6 +100,44 @@ final class PondTest extends TestCase
         }
     }
 
+    public function testGetUrlAndQueryParamsMaskPercentEncodedNestedUrls(): void
+    {
+        $factory = new Psr17Factory();
+        $redirect = 'https://app.example.com/cb?token=nested-url-tok&password=nested-url-pass';
+        $request = $factory->createServerRequest(
+            'GET',
+            'https://example.com/login?redirect=' . rawurlencode($redirect) . '&page=2'
+        )->withQueryParams([
+            'redirect' => $redirect,
+            'page' => '2',
+        ]);
+
+        $pond = Pond::ripple();
+        $pond->setRequest($request);
+
+        try {
+            $url = $pond->getUrl();
+            $queryParams = $pond->getQueryParams();
+
+            self::assertSame(
+                'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3D%2A%2A%2A%26password%3D%2A%2A%2A&page=2',
+                $url
+            );
+            self::assertIsString($url);
+            self::assertStringNotContainsString('nested-url-tok', $url);
+            self::assertStringNotContainsString('nested-url-pass', $url);
+            self::assertSame(
+                [
+                    'redirect' => 'https://app.example.com/cb?token=***&password=***',
+                    'page' => '2',
+                ],
+                $queryParams
+            );
+        } finally {
+            $pond->clearRequest();
+        }
+    }
+
     public function testGetHeaders(): void
     {
         $headers = $this->context->getHeaders();

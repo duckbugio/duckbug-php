@@ -367,6 +367,100 @@ final class SanitizerTest extends TestCase
         );
     }
 
+    public function testSanitizeUrlMasksPercentEncodedNestedUrlsAndSecretsInQueryValues(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token']);
+
+        $encodedNested = $sanitizer->sanitizeUrl(
+            'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3Dnested-tok%26password%3Dnested-pass&page=2'
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3D%2A%2A%2A%26password%3D%2A%2A%2A&page=2',
+            $encodedNested
+        );
+        self::assertStringNotContainsString('nested-tok', $encodedNested);
+        self::assertStringNotContainsString('nested-pass', $encodedNested);
+
+        $encodedCredentials = $sanitizer->sanitizeUrl(
+            'https://example.com/login?redirect=https%3A%2F%2Fadmin%3Anested-pass%40app.example.com%2Fcb%3Ftoken%3Dnested-tok'
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb%3Ftoken%3D%2A%2A%2A',
+            $encodedCredentials
+        );
+        self::assertStringNotContainsString('nested-pass', $encodedCredentials);
+        self::assertStringNotContainsString('nested-tok', $encodedCredentials);
+
+        self::assertSame(
+            'https://example.com/login?payload=%7B%22password%22%3A%22%2A%2A%2A%22%2C%22user%22%3A%22alice%22%7D',
+            $sanitizer->sanitizeUrl(
+                'https://example.com/login?payload=%7B%22password%22%3A%22nested-json-pass%22%2C%22user%22%3A%22alice%22%7D'
+            )
+        );
+        self::assertSame(
+            'https://example.com/login?header=Authorization%3A%20%2A%2A%2A',
+            $sanitizer->sanitizeUrl(
+                'https://example.com/login?header=Authorization%3A+Bearer+nested-jwt-secret'
+            )
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Fpage%3D1%26token%3D%2A%2A%2A',
+            $sanitizer->sanitizeUrl(
+                'https://example.com/login?redirect=https://app.example.com/cb?page=1%26token%3Dnested-tok'
+            )
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Fpage%3D2%26lang%3Den&label=hello%20world&user%5Bname%5D=alice',
+            $sanitizer->sanitizeUrl(
+                'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Fpage%3D2%26lang%3Den&label=hello%20world&user%5Bname%5D=alice'
+            )
+        );
+
+        $customMaskSanitizer = new Sanitizer(['password', 'token'], ['authorization', 'cookie'], '[REDACTED]');
+        self::assertSame(
+            'https://example.com/login?redirect=https://app.example.com/cb/foo%20bar?token=[REDACTED]',
+            $customMaskSanitizer->sanitizeUrl(
+                'https://example.com/login?redirect=https://app.example.com/cb/foo%20bar?token=nested-tok'
+            )
+        );
+    }
+
+    public function testSanitizeUrlMasksSecretsInQueryPairsWithoutEqualsAndBeforeFirstEquals(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token']);
+
+        self::assertSame(
+            'https://example.com/reset?flag;token=***;password=***',
+            $sanitizer->sanitizeUrl('https://example.com/reset?flag;token=semi-tok;password=semi-pass')
+        );
+        self::assertSame(
+            'https://example.com/reset?{"password":"***"}',
+            $sanitizer->sanitizeUrl('https://example.com/reset?{"password":"secret"}')
+        );
+        self::assertSame(
+            'https://example.com/reset?%7B%22password%22%3A%22%2A%2A%2A%22%7D',
+            $sanitizer->sanitizeUrl('https://example.com/reset?%7B%22password%22%3A%22secret%22%7D')
+        );
+        self::assertSame(
+            'https://example.com/reset?flag%3Btoken=%2A%2A%2A',
+            $sanitizer->sanitizeUrl('https://example.com/reset?flag%3Btoken=semi-tok')
+        );
+        self::assertSame(
+            'https://example.com/app#/reset/token=***',
+            $sanitizer->sanitizeUrl('https://example.com/app#/reset/token=hash-tok')
+        );
+        self::assertSame(
+            'https://example.com/app#{"password":"***","flag":"a=1"}',
+            $sanitizer->sanitizeUrl('https://example.com/app#{"password":"secret","flag":"a=1"}')
+        );
+        self::assertSame(
+            'https://example.com/reset?flag&page=2&time=12:30&email=alice@example.com&user%5Bpassword%5D=***',
+            $sanitizer->sanitizeUrl(
+                'https://example.com/reset?flag&page=2&time=12:30&email=alice@example.com&user%5Bpassword%5D=secret'
+            )
+        );
+    }
+
     public function testSanitizeStringHandlesLargeQuotedSecretsWithoutPcreFailure(): void
     {
         $sanitizer = new Sanitizer(['password']);

@@ -455,6 +455,7 @@ final class Sanitizer
 
             $eqPos = strpos($pair, '=');
             if ($eqPos === false) {
+                $pairs[$index] = $this->sanitizeQueryPart($pair);
                 continue;
             }
 
@@ -464,13 +465,127 @@ final class Sanitizer
                 continue;
             }
 
-            if ($eqPos + 1 < \strlen($pair)) {
-                $rawValue = substr($pair, $eqPos + 1);
-                $pairs[$index] = $rawKey . '=' . $this->sanitizeString($rawValue);
-            }
+            $pairs[$index] = $this->sanitizeQueryPair($pair, $rawKey, $eqPos);
         }
 
         return implode('&', $pairs);
+    }
+
+    private function sanitizeQueryPart(string $part): string
+    {
+        $sanitized = $this->sanitizeString($part);
+        if ($sanitized === $this->mask || strpos($part, '%') === false) {
+            return $sanitized;
+        }
+
+        $decoded = urldecode($part);
+        $sanitizedDecoded = $this->sanitizeString($decoded);
+        if ($sanitizedDecoded === $this->mask && $sanitizedDecoded !== $decoded) {
+            return $this->mask;
+        }
+
+        if ($sanitizedDecoded !== urldecode($sanitized)) {
+            return rawurlencode($sanitizedDecoded);
+        }
+
+        return $sanitized;
+    }
+
+    private function sanitizeQueryPair(string $pair, string $rawKey, int $eqPos): string
+    {
+        $sanitizedPair = $this->sanitizeString($pair);
+        if ($sanitizedPair === $this->mask || strpos($pair, '%') === false) {
+            return $sanitizedPair;
+        }
+
+        $rawValue = $eqPos + 1 < \strlen($pair) ? substr($pair, $eqPos + 1) : '';
+        $hasEncodedValue = strpos($rawValue, '%') !== false;
+        $decodedValue = $hasEncodedValue ? urldecode($rawValue) : $rawValue;
+
+        $result = $sanitizedPair;
+        if ($hasEncodedValue) {
+            $decodedPair = $rawKey . '=' . $decodedValue;
+            $sanitizedDecodedPair = $this->sanitizeString($decodedPair);
+            if ($sanitizedDecodedPair === $this->mask && $sanitizedDecodedPair !== $decodedPair) {
+                return $this->mask;
+            }
+
+            if ($sanitizedDecodedPair !== $this->decodeQueryPairValue($sanitizedPair)) {
+                $result = $this->encodeQueryPairValue($sanitizedDecodedPair);
+            }
+        }
+
+        if (strpos($rawKey, '%') !== false) {
+            $fullyDecodedPair = urldecode($rawKey) . '=' . $decodedValue;
+            $sanitizedFullyDecoded = $this->sanitizeString($fullyDecodedPair);
+            if ($sanitizedFullyDecoded === $this->mask && $sanitizedFullyDecoded !== $fullyDecodedPair) {
+                return $this->mask;
+            }
+
+            if ($sanitizedFullyDecoded !== $this->decodeQueryPair($result, $hasEncodedValue)) {
+                return $this->encodeQueryPair($sanitizedFullyDecoded, $rawKey);
+            }
+        }
+
+        return $result;
+    }
+
+    private function decodeQueryPairValue(string $pair): string
+    {
+        $eqPos = strpos($pair, '=');
+        if ($eqPos === false) {
+            return urldecode($pair);
+        }
+
+        if ($eqPos + 1 >= \strlen($pair)) {
+            return $pair;
+        }
+
+        return substr($pair, 0, $eqPos + 1) . urldecode(substr($pair, $eqPos + 1));
+    }
+
+    private function decodeQueryPair(string $pair, bool $decodeValue): string
+    {
+        $eqPos = strpos($pair, '=');
+        if ($eqPos === false) {
+            return urldecode($pair);
+        }
+
+        $decodedKey = urldecode(substr($pair, 0, $eqPos));
+        if ($eqPos + 1 >= \strlen($pair)) {
+            return $decodedKey . '=';
+        }
+
+        $rawValue = substr($pair, $eqPos + 1);
+
+        return $decodedKey . '=' . ($decodeValue ? urldecode($rawValue) : $rawValue);
+    }
+
+    private function encodeQueryPairValue(string $pair): string
+    {
+        $eqPos = strpos($pair, '=');
+        if ($eqPos === false) {
+            return rawurlencode($pair);
+        }
+
+        $rawKey = substr($pair, 0, $eqPos);
+        $value = $eqPos + 1 < \strlen($pair) ? substr($pair, $eqPos + 1) : '';
+
+        return $rawKey . '=' . rawurlencode($value);
+    }
+
+    private function encodeQueryPair(string $decodedPair, string $originalRawKey): string
+    {
+        $eqPos = strpos($decodedPair, '=');
+        if ($eqPos === false) {
+            return rawurlencode($decodedPair);
+        }
+
+        $decodedKey = substr($decodedPair, 0, $eqPos);
+        $encodedKey = $decodedKey === urldecode($originalRawKey) ? $originalRawKey : rawurlencode($decodedKey);
+        $value = $eqPos + 1 < \strlen($decodedPair) ? substr($decodedPair, $eqPos + 1) : '';
+
+        return $encodedKey . '=' . rawurlencode($value);
     }
 
     private function sanitizeUrlFragment(string $fragment): string
@@ -487,17 +602,17 @@ final class Sanitizer
                 $prefix = substr($body, 0, $queryPos + 1);
                 $query = substr($body, $queryPos + 1);
 
-                return '#' . $this->sanitizeString($prefix) . $this->sanitizeQueryString($query);
+                return '#' . $this->sanitizeQueryPart($prefix) . $this->sanitizeQueryString($query);
             }
 
-            return '#' . $this->sanitizeString($body);
+            return '#' . $this->sanitizeQueryPart($body);
         }
 
         if ($eqPos !== false) {
             return '#' . $this->sanitizeQueryString($body);
         }
 
-        return '#' . $this->sanitizeString($body);
+        return '#' . $this->sanitizeQueryPart($body);
     }
 
     private function isSensitiveQueryKey(string $rawKey): bool
