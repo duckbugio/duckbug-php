@@ -1,0 +1,507 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DuckBug\Tests\Unit\Core;
+
+use DuckBug\Core\Sanitizer;
+use Error;
+use JsonSerializable;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+use stdClass;
+
+/**
+ * @internal
+ */
+final class SanitizerTest extends TestCase
+{
+    public function testSanitizeContextMasksNestedKeysAndEmbeddedStrings(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'custom_secret']);
+
+        $result = $sanitizer->sanitizeContext([
+            'password' => 'top-secret',
+            'CUSTOM_SECRET' => 'custom-val',
+            'safe' => 'visible',
+            'nested' => [
+                'token' => 'nested-token',
+                'url' => 'https://api.example.com/v1?token=inline-token&page=2',
+            ],
+        ]);
+
+        self::assertSame('***', $result['password']);
+        self::assertSame('***', $result['CUSTOM_SECRET']);
+        self::assertSame('visible', $result['safe']);
+        self::assertSame('***', $result['nested']['token']);
+        self::assertSame('https://api.example.com/v1?token=***&page=2', $result['nested']['url']);
+    }
+
+    public function testSanitizeStringRedactsStructuredSecrets(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'api_key', 'ssn', 'x-custom-secret']);
+
+        self::assertSame(
+            'mysql:host=db;password=***;dbname=app',
+            $sanitizer->sanitizeString('mysql:host=db;password=my_db_pass;dbname=app')
+        );
+        self::assertSame(
+            'GET https://api.test/v1?api_key=***&page=1',
+            $sanitizer->sanitizeString('GET https://api.test/v1?api_key=sk_live_123&page=1')
+        );
+        self::assertSame(
+            '{"password": "***", "ssn": "***", "token": ***, "user": "alice"}',
+            $sanitizer->sanitizeString('{"password": "my\\"pass", "ssn": "123-45-6789", "token": 987654, "user": "alice"}')
+        );
+        self::assertSame(
+            "['password' => '***', 'user' => 'alice']",
+            $sanitizer->sanitizeString("['password' => 'secret123', 'user' => 'alice']")
+        );
+        self::assertSame(
+            'Failed with password: "***" and token: \'***\'',
+            $sanitizer->sanitizeString('Failed with password: "my-secret" and token: \'tok-123\'')
+        );
+        self::assertSame(
+            'Authorization: ***; X-Api-Key: ***; X-Custom-Secret: ***',
+            $sanitizer->sanitizeString('Authorization: Bearer eyJhbGci.payload.sig; X-Api-Key: sk_123; X-Custom-Secret: top_secret')
+        );
+        self::assertSame(
+            'postgres://admin:***@db.internal:5432/app',
+            $sanitizer->sanitizeString('postgres://admin:supersecret@db.internal:5432/app')
+        );
+        self::assertSame(
+            'redis://:***@cache.internal:6379/0',
+            $sanitizer->sanitizeString('redis://:redis_secret@cache.internal:6379/0')
+        );
+        self::assertSame(
+            'GET https://api.test/v1?user%5Bpassword%5D=***&page=1',
+            $sanitizer->sanitizeString('GET https://api.test/v1?user%5Bpassword%5D=secret&page=1')
+        );
+        self::assertSame(
+            'GET https://api.test/v1?user%5bpassword%5d%5bconfirm%5d=***&page=1',
+            $sanitizer->sanitizeString('GET https://api.test/v1?user%5bpassword%5d%5bconfirm%5d=secret&page=1')
+        );
+        self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: session_id=abc123; theme=dark')
+        );
+        self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: session_id="my_secret"; theme=dark')
+        );
+        self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: a=1; session_id="my_secret"')
+        );
+        self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: session_id="my\\"secret"; theme=dark')
+        );
+        self::assertSame(
+            'Cookie: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Cookie: session_id=abc123; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            'Cookie: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Cookie: session_id="my_secret"; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            '{"header": "Cookie: ***"}',
+            $sanitizer->sanitizeString('{"header": "Cookie: session_id=abc123; theme=dark"}')
+        );
+        self::assertSame(
+            '{"header": "Cookie: ***"}',
+            $sanitizer->sanitizeString('{"header": "Cookie: session_id=\\"my_secret\\"; theme=dark"}')
+        );
+        self::assertSame(
+            'Set-Cookie: ***; Path=/; HttpOnly',
+            $sanitizer->sanitizeString('Set-Cookie: session_id="my_secret"; Path=/; HttpOnly')
+        );
+        self::assertSame(
+            'Set-Cookie: ***; Path=/; HttpOnly; Secure',
+            $sanitizer->sanitizeString('Set-Cookie: session_id=abc123; Path=/; HttpOnly; Secure')
+        );
+        self::assertSame(
+            'Set-Cookie: ***; Path=/',
+            $sanitizer->sanitizeString('Set-Cookie: session_id="my\\"secret"; Path=/')
+        );
+        self::assertSame(
+            '{"header": "Set-Cookie: ***; Path=/; HttpOnly"}',
+            $sanitizer->sanitizeString('{"header": "Set-Cookie: session_id=\\"my_secret\\"; Path=/; HttpOnly"}')
+        );
+        self::assertSame(
+            'Set-Cookie: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Set-Cookie: session_id="my_secret"; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            'Authorization: ***',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", realm="test", response="secret_hash"')
+        );
+        self::assertSame(
+            'Authorization: ***',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", realm="http-auth@example.org", uri="/dir/index.html", algorithm=SHA-256, nonce="7ypf/xlj9", nc=00000001, cnonce="f2/wE4", qop=auth, response="secret_hash"')
+        );
+        self::assertSame(
+            'Authorization: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", realm="test", response="secret_hash"; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            '{"header": "Authorization: ***"}',
+            $sanitizer->sanitizeString('{"header": "Authorization: Digest username=\\"Mufasa\\", realm=\\"test\\", response=\\"secret_hash\\""}')
+        );
+        self::assertSame(
+            'Authorization: ***, failed to connect',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", response="secret_hash", failed to connect')
+        );
+        self::assertSame(
+            '{"dsn":"postgres://admin:***@db.internal:5432/app","email":"alice@example.com"}',
+            $sanitizer->sanitizeString('{"dsn":"postgres://admin:supersecret@db.internal:5432/app","email":"alice@example.com"}')
+        );
+        self::assertSame(
+            '{"X-Api-Key": "***", "X-Auth-Token": "***", "Set-Cookie": "***"}',
+            $sanitizer->sanitizeString('{"X-Api-Key": "sk_live_123", "X-Auth-Token": "tok_secret", "Set-Cookie": "session_id=abc123; HttpOnly"}')
+        );
+        self::assertSame(
+            "['X-Api-Key' => '***', 'X-Auth-Token' => '***']",
+            $sanitizer->sanitizeString("['X-Api-Key' => 'sk_live_123', 'X-Auth-Token' => 'tok_secret']")
+        );
+    }
+
+    public function testSanitizeStringMasksQuotedSensitiveHeaderNamesWithoutSensitiveFields(): void
+    {
+        $sanitizer = new Sanitizer([], ['authorization', 'cookie', 'set-cookie', 'x-api-key', 'x-auth-token']);
+
+        self::assertSame(
+            '{"Authorization": "***", "Cookie": "***", "Set-Cookie": "***", "X-Api-Key": "***", "X-Auth-Token": "***", "user": "alice"}',
+            $sanitizer->sanitizeString('{"Authorization": "Bearer eyJ.payload.sig", "Cookie": "session_id=abc123", "Set-Cookie": "session_id=abc123; HttpOnly", "X-Api-Key": "sk_live_123", "X-Auth-Token": "tok_secret", "user": "alice"}')
+        );
+        self::assertSame(
+            "['Authorization' => '***', 'Cookie' => '***', 'X-Api-Key' => '***']",
+            $sanitizer->sanitizeString("['Authorization' => 'Bearer eyJ.payload.sig', 'Cookie' => 'session_id=abc123', 'X-Api-Key' => 'sk_live_123']")
+        );
+    }
+
+    public function testSanitizeStringMasksJsonEscapedQuotedValuesAndPreservesValidJson(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'api_key']);
+
+        $cases = [
+            [
+                ['sql' => 'SELECT * FROM users WHERE password="super_secret"'],
+                ['sql' => 'SELECT * FROM users WHERE password="***"'],
+            ],
+            [
+                ['sql' => 'SELECT * FROM users WHERE password="my\\"secret"'],
+                ['sql' => 'SELECT * FROM users WHERE password="***"'],
+            ],
+            [
+                ['sql' => 'SELECT * FROM users WHERE password="secret\\\\"'],
+                ['sql' => 'SELECT * FROM users WHERE password="***"'],
+            ],
+            [
+                ['header' => 'X-Api-Key: "sk_123"'],
+                ['header' => 'X-Api-Key: "***"'],
+            ],
+            [
+                ['message' => 'Failed with password: "my-secret"'],
+                ['message' => 'Failed with password: "***"'],
+            ],
+            [
+                ['header' => 'Set-Cookie: "my_secret"'],
+                ['header' => 'Set-Cookie: ***'],
+            ],
+        ];
+
+        foreach ($cases as $case) {
+            $encoded = json_encode($case[0]);
+            self::assertIsString($encoded);
+
+            $sanitized = $sanitizer->sanitizeString($encoded);
+            $expected = json_encode($case[1]);
+            self::assertIsString($expected);
+
+            self::assertSame($expected, $sanitized);
+            self::assertSame($case[1], json_decode($sanitized, true));
+        }
+    }
+
+    public function testSanitizeStringMasksEscapedUrlPasswordsFromJsonEncode(): void
+    {
+        $sanitizer = new Sanitizer(['password']);
+
+        $postgresJson = json_encode([
+            'dsn' => 'postgres://admin:supersecret@db.internal:5432/app',
+            'email' => 'alice@example.com',
+        ]);
+        self::assertIsString($postgresJson);
+        self::assertStringContainsString(':\\/\\/', $postgresJson);
+
+        $sanitizedPostgres = $sanitizer->sanitizeString($postgresJson);
+        self::assertSame(
+            '{"dsn":"postgres:\/\/admin:***@db.internal:5432\/app","email":"alice@example.com"}',
+            $sanitizedPostgres
+        );
+        self::assertSame(
+            [
+                'dsn' => 'postgres://admin:***@db.internal:5432/app',
+                'email' => 'alice@example.com',
+            ],
+            json_decode($sanitizedPostgres, true)
+        );
+
+        $redisJson = json_encode(['dsn' => 'redis://:redis_secret@cache.internal:6379/0']);
+        self::assertIsString($redisJson);
+        self::assertSame(
+            '{"dsn":"redis:\/\/:***@cache.internal:6379\/0"}',
+            $sanitizer->sanitizeString($redisJson)
+        );
+    }
+
+    public function testSanitizeStringDoesNotCorruptNaturalProseOrComparisons(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'api_key', 'authorization', 'cookie', 'session', 'secret']);
+
+        $messages = [
+            'Invalid password provided',
+            'Session expired: please log in again',
+            'Invalid token: expected string',
+            'Missing authorization: access denied',
+            'Cookie could not be parsed',
+            'Missing cookie: please enable cookies',
+            'Secret configuration missing',
+            'Assertion failed: password == expected',
+            'RuntimeException: Failed to connect to https://example.com/users/alice@example.com',
+            '{"url":"https://example.com","email":"alice@example.com"}',
+            '{"url":"https://example.com:8443","email":"alice@example.com"}',
+            'https://example.com:8443?email=alice@example.com',
+            'https://example.com?time=12:30&email=alice@example.com',
+            '(https://example.com:8443), contact: alice@example.com',
+            '{"url":"https:\/\/example.com:8443\/users\/alice@example.com"}',
+            '{"url":"https:\/\/example.com:8443","email":"alice@example.com"}',
+            '{"url":"https:\/\/example.com\/users\/alice@example.com"}',
+        ];
+
+        foreach ($messages as $message) {
+            self::assertSame($message, $sanitizer->sanitizeString($message));
+        }
+    }
+
+    public function testSanitizeTagMasksSensitiveKeyValues(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'custom_secret']);
+
+        self::assertSame('password:***', $sanitizer->sanitizeTag('password:mysecret'));
+        self::assertSame('CUSTOM_SECRET:***', $sanitizer->sanitizeTag('CUSTOM_SECRET:xyz'));
+        self::assertSame('module:billing', $sanitizer->sanitizeTag('module:billing'));
+        self::assertSame('url:https://a.test?password=***', $sanitizer->sanitizeTag('url:https://a.test?password=secret'));
+    }
+
+    public function testSanitizeUrlMasksCredentialsAndSensitiveQueryParams(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'custom_secret']);
+
+        self::assertSame(
+            'https://admin:***@example.com/reset?token=***&custom_secret=***&user%5Bpassword%5D=***&page=2#top',
+            $sanitizer->sanitizeUrl(
+                'https://admin:pass123@example.com/reset?token=abc&custom_secret=xyz&user%5Bpassword%5D=secret&page=2#top'
+            )
+        );
+        self::assertSame('https://example.com/test', $sanitizer->sanitizeUrl('https://example.com/test'));
+        self::assertSame(
+            'redis://:***@cache.internal:6379/0?token=***&page=1',
+            $sanitizer->sanitizeUrl('redis://:redis_secret@cache.internal:6379/0?token=abc&page=1')
+        );
+        self::assertSame(
+            'https://example.com:8443?email=alice@example.com',
+            $sanitizer->sanitizeUrl('https://example.com:8443?email=alice@example.com')
+        );
+        self::assertSame(
+            'https://example.com?time=12:30&email=alice@example.com',
+            $sanitizer->sanitizeUrl('https://example.com?time=12:30&email=alice@example.com')
+        );
+        self::assertSame(
+            'https://example.com:8443#alice@example.com',
+            $sanitizer->sanitizeUrl('https://example.com:8443#alice@example.com')
+        );
+    }
+
+    public function testSanitizeStringHandlesLargeQuotedSecretsWithoutPcreFailure(): void
+    {
+        $sanitizer = new Sanitizer(['password']);
+        $longDoubleQuoted = '{"password": "' . str_repeat('a', 50000) . '\\"' . str_repeat('b', 50000) . '", "user": "alice"}';
+        $longSingleQuoted = "['password' => '" . str_repeat('c', 50000) . "\\'" . str_repeat('d', 50000) . "', 'user' => 'alice']";
+
+        self::assertSame('{"password": "***", "user": "alice"}', $sanitizer->sanitizeString($longDoubleQuoted));
+        self::assertSame("['password' => '***', 'user' => 'alice']", $sanitizer->sanitizeString($longSingleQuoted));
+    }
+
+    public function testSanitizeContextMasksObjectsJsonSerializableStringableAndCycles(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'ssn']);
+
+        $dto = new stdClass();
+        $dto->password = 'dto-secret';
+        $dto->name = 'alice';
+        $dto->url = 'https://api.test?token=dto-tok';
+
+        $jsonObject = new class() implements JsonSerializable {
+            public function jsonSerialize(): array
+            {
+                return [
+                    'token' => 'json-secret',
+                    'nested' => ['ssn' => '123-45-6789'],
+                    'safe' => 'ok',
+                ];
+            }
+        };
+
+        $stringable = new class() {
+            public function __toString(): string
+            {
+                return 'https://api.test?token=str-secret';
+            }
+        };
+
+        $cyclic = new stdClass();
+        $cyclic->password = 'cycle-secret';
+        $cyclic->self = $cyclic;
+
+        $result = $sanitizer->sanitizeContext([
+            'dto' => $dto,
+            'dto_copy' => $dto,
+            'json' => $jsonObject,
+            'stringable' => $stringable,
+            'cyclic' => $cyclic,
+        ]);
+
+        self::assertSame('***', $result['dto']['password']);
+        self::assertSame('alice', $result['dto']['name']);
+        self::assertSame('https://api.test?token=***', $result['dto']['url']);
+        self::assertSame('***', $result['dto_copy']['password']);
+        self::assertSame('alice', $result['dto_copy']['name']);
+        self::assertSame('***', $result['json']['token']);
+        self::assertSame('***', $result['json']['nested']['ssn']);
+        self::assertSame('ok', $result['json']['safe']);
+        self::assertSame('https://api.test?token=***', $result['stringable']);
+        self::assertSame('***', $result['cyclic']['password']);
+        self::assertSame('[Circular]', $result['cyclic']['self']);
+
+        $encoded = json_encode($result);
+        self::assertIsString($encoded);
+        self::assertStringNotContainsString('dto-secret', $encoded);
+        self::assertStringNotContainsString('dto-tok', $encoded);
+        self::assertStringNotContainsString('json-secret', $encoded);
+        self::assertStringNotContainsString('123-45-6789', $encoded);
+        self::assertStringNotContainsString('str-secret', $encoded);
+        self::assertStringNotContainsString('cycle-secret', $encoded);
+    }
+
+    public function testSanitizeStringFailsClosedOnPcreError(): void
+    {
+        $sanitizer = new Sanitizer(['password'], ['authorization', 'cookie'], '[REDACTED]');
+        $input = 'https://user:aaaaa https://admin:supersecret@example.com/path';
+
+        self::assertSame(
+            'https://user:aaaaa https://admin:[REDACTED]@example.com/path',
+            $sanitizer->sanitizeString($input)
+        );
+
+        $previousLimit = ini_set('pcre.backtrack_limit', '1');
+
+        try {
+            $sanitizedString = $sanitizer->sanitizeString($input);
+            $sanitizedUrl = $sanitizer->sanitizeUrl($input);
+            $lastError = preg_last_error();
+        } finally {
+            if ($previousLimit !== false) {
+                ini_set('pcre.backtrack_limit', $previousLimit);
+            }
+        }
+
+        self::assertSame(PREG_BACKTRACK_LIMIT_ERROR, $lastError);
+        self::assertSame('[REDACTED]', $sanitizedString);
+        self::assertSame('[REDACTED]', $sanitizedUrl);
+    }
+
+    public function testSanitizeContextMasksObjectsWhenJsonSerializeOrToStringThrows(): void
+    {
+        $sanitizer = new Sanitizer(['password'], ['authorization', 'cookie'], '[REDACTED]');
+
+        $throwingJson = new class() implements JsonSerializable {
+            public function jsonSerialize(): array
+            {
+                throw new RuntimeException('jsonSerialize failed');
+            }
+        };
+
+        $throwingStringable = new class() {
+            public function __toString(): string
+            {
+                throw new Error('__toString failed');
+            }
+        };
+
+        $result = $sanitizer->sanitizeContext([
+            'throwing_json' => $throwingJson,
+            'throwing_stringable' => $throwingStringable,
+            'password' => 'secret-value',
+            'safe' => 'ok',
+        ]);
+
+        self::assertSame('[REDACTED]', $result['throwing_json']);
+        self::assertSame('[REDACTED]', $result['throwing_stringable']);
+        self::assertSame('[REDACTED]', $result['password']);
+        self::assertSame('ok', $result['safe']);
+    }
+
+    public function testSanitizeContextSerializesThrowableWithoutLeakingTraceArgs(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'ssn']);
+        $exception = $this->createExceptionWithSensitiveTraceArgs(
+            'alice',
+            'super-secret-pass',
+            '123-45-6789'
+        );
+
+        $result = $sanitizer->sanitizeContext([
+            'exception' => $exception,
+            'error' => new Error('Failed for token=err-secret-tok', 500),
+        ]);
+
+        self::assertIsArray($result['exception']);
+        self::assertSame(RuntimeException::class, $result['exception']['type']);
+        self::assertSame('Login failed with password=***', $result['exception']['message']);
+        self::assertSame(401, $result['exception']['code']);
+        self::assertSame($exception->getFile(), $result['exception']['file']);
+        self::assertSame($exception->getLine(), $result['exception']['line']);
+        self::assertArrayNotHasKey('trace', $result['exception']);
+
+        self::assertIsArray($result['exception']['previous']);
+        self::assertSame(RuntimeException::class, $result['exception']['previous']['type']);
+        self::assertSame('Previous failure token=***', $result['exception']['previous']['message']);
+
+        self::assertIsArray($result['error']);
+        self::assertSame(Error::class, $result['error']['type']);
+        self::assertSame('Failed for token=***', $result['error']['message']);
+        self::assertSame(500, $result['error']['code']);
+
+        $encoded = json_encode($result);
+        self::assertIsString($encoded);
+        self::assertStringNotContainsString('super-secret-pass', $encoded);
+        self::assertStringNotContainsString('super-secret-pa', $encoded);
+        self::assertStringNotContainsString('123-45-6789', $encoded);
+        self::assertStringNotContainsString('prev-secret-tok', $encoded);
+        self::assertStringNotContainsString('err-secret-tok', $encoded);
+        self::assertStringNotContainsString('createExceptionWithSensitiveTraceArgs', $encoded);
+    }
+
+    private function createExceptionWithSensitiveTraceArgs(
+        string $username,
+        string $password,
+        string $ssn
+    ): RuntimeException {
+        $previous = new RuntimeException('Previous failure token=prev-secret-tok', 502);
+
+        return new RuntimeException('Login failed with password=' . $password, 401, $previous);
+    }
+}

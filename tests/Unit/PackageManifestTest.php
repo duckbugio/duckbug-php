@@ -52,6 +52,7 @@ final class PackageManifestTest extends TestCase
             'src/Duck.php' => 'packages/core/src/Duck.php',
             'src/Pond.php' => 'packages/core/src/Pond.php',
             'src/Core/Client.php' => 'packages/core/src/Core/Client.php',
+            'src/Core/Sanitizer.php' => 'packages/core/src/Core/Sanitizer.php',
             'src/Core/Event.php' => 'packages/core/src/Core/Event.php',
             'src/Core/ErrorEvent.php' => 'packages/core/src/Core/ErrorEvent.php',
             'src/Core/LogEvent.php' => 'packages/core/src/Core/LogEvent.php',

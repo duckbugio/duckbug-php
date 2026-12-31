@@ -56,6 +56,22 @@ final class PondTest extends TestCase
         self::assertSame('https://example.com/test', $this->context->getUrl());
     }
 
+    public function testGetUrlMasksSensitiveQueryParams(): void
+    {
+        $_SERVER['REQUEST_URI'] = '/reset?token=secret123&custom_secret=abc&page=2';
+        $_SERVER['QUERY_STRING'] = 'token=secret123&custom_secret=abc&page=2';
+        $pond = Pond::ripple(['custom_secret']);
+
+        try {
+            self::assertSame(
+                'https://example.com/reset?token=***&custom_secret=***&page=2',
+                $pond->getUrl()
+            );
+        } finally {
+            unset($_SERVER['QUERY_STRING']);
+        }
+    }
+
     public function testGetHeaders(): void
     {
         $headers = $this->context->getHeaders();

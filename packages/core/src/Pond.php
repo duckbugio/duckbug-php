@@ -31,6 +31,11 @@ final class Pond
         return new self($sensitiveFields);
     }
 
+    public function getSanitizer(): Sanitizer
+    {
+        return $this->sanitizer;
+    }
+
     public function getRequest(): ServerRequestInterface
     {
         if ($this->request instanceof ServerRequestInterface) {
@@ -100,7 +105,7 @@ final class Pond
 
         $scheme = $uri->getScheme() !== '' ? $uri->getScheme() : 'http';
 
-        return (string)$uri->withScheme($scheme)->withHost($host);
+        return $this->sanitizer->sanitizeUrl((string)$uri->withScheme($scheme)->withHost($host));
     }
 
     public function getHeaders(): ?array
