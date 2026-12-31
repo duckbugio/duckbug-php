@@ -12,6 +12,9 @@ final class Sanitizer
     private const MAX_DEPTH = 32;
     private const QUOTED_VALUE_PATTERN = '"[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"|\'[^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+\'';
     private const COOKIE_VALUE_PATTERN = '(?:"[^"\\\\\r\n;]*+(?:\\\\[^\r\n][^"\\\\\r\n;]*+)*+"|\\\\"[^"\\\\\r\n;]*+\\\\"|[^\s;,\r\n\'")}\]]*+)';
+    private const AUTH_PARAM_VALUE_PATTERN = '(?:"[^"\\\\\r\n]*+(?:\\\\[^\r\n][^"\\\\\r\n]*+)*+"|\\\\"(?:[^"\\\\\r\n]++|\\\\(?!"))*+\\\\"|[^\s,;\r\n\'")}\]]++)';
+    private const URL_PASSWORD_PATTERN = '/([a-z][a-z0-9+.-]*:\/\/[^\/\s?#:@]*:)([^\/\s?#@]+)(@)/i';
+    private const EMBEDDED_URL_PASSWORD_PATTERN = '/([a-z][a-z0-9+.-]*:\/\/[^\/\s?#:@"\',;)}\]<>]*:)([^\/\s?#@"\',;)}\]<>]+)(@)/i';
 
     /** @var string[] */
     private $sensitiveFields;
@@ -33,6 +36,9 @@ final class Sanitizer
 
     /** @var bool */
     private $maskCookieHeader;
+
+    /** @var bool */
+    private $maskSetCookieHeader;
 
     /** @var bool */
     private $maskUrlPassword;
@@ -57,6 +63,8 @@ final class Sanitizer
             || \in_array('authorization', $this->sensitiveHeaderNames, true);
         $this->maskCookieHeader = \in_array('cookie', $this->sensitiveFields, true)
             || \in_array('cookie', $this->sensitiveHeaderNames, true);
+        $this->maskSetCookieHeader = \in_array('set-cookie', $this->sensitiveFields, true)
+            || \in_array('set-cookie', $this->sensitiveHeaderNames, true);
         $this->maskUrlPassword = \in_array('password', $this->sensitiveFields, true);
     }
 
@@ -156,7 +164,7 @@ final class Sanitizer
 
         if ($this->maskUrlPassword && strpos($url, '://') !== false && strpos($url, '@') !== false) {
             $url = $this->replacePattern(
-                '/([a-z][a-z0-9+.-]*:\/\/[^\/\s:@]*:)([^\/\s@]+)(@)/i',
+                self::URL_PASSWORD_PATTERN,
                 function (array $matches): string {
                     return $matches[1] . $this->mask . $matches[3];
                 },
@@ -207,7 +215,7 @@ final class Sanitizer
 
         if ($this->maskUrlPassword && strpos($value, '://') !== false && strpos($value, '@') !== false) {
             $value = $this->replacePattern(
-                '/([a-z][a-z0-9+.-]*:\/\/[^\/\s:@]*:)([^\/\s@]+)(@)/i',
+                self::EMBEDDED_URL_PASSWORD_PATTERN,
                 function (array $matches): string {
                     return $matches[1] . $this->mask . $matches[3];
                 },
@@ -243,6 +251,16 @@ final class Sanitizer
             );
         }
 
+        if ($this->maskSetCookieHeader && strpos($value, ':') !== false) {
+            $value = $this->replacePattern(
+                '/((?<![a-zA-Z0-9_-])set-cookie\s*:\s*)(?:[^\s=;,:\r\n\'")}\]]++=' . self::COOKIE_VALUE_PATTERN . '|' . self::QUOTED_VALUE_PATTERN . '|[^\s,;\'")}\]]+)/i',
+                function (array $matches): string {
+                    return $matches[1] . $this->mask;
+                },
+                $value
+            );
+        }
+
         if ($this->fieldPattern !== null && strpos($value, '=') !== false) {
             $value = $this->replacePattern(
                 '/((?:(?<![a-zA-Z0-9_-])|(?<=%5[bB]))(?:' . $this->fieldPattern . ')(?:\]|%5[dD])?+(?:(?:\[|%5[bB])(?:[^\]\[\s&=;,\'")}\]%]++|%(?!5[bBdD]))*+(?:\]|%5[dD]))*+\s*=(?!=)\s*)(' . self::QUOTED_VALUE_PATTERN . '|[^\s&;,\'")}\]]+)/i',
@@ -255,7 +273,7 @@ final class Sanitizer
 
         if ($this->maskAuthorizationHeader && strpos($value, ':') !== false) {
             $value = $this->replacePattern(
-                '/((?<![a-zA-Z0-9_-])authorization\s*:\s*)(?:(?:bearer|basic|token|digest|apikey)\s+[^\s,;\'")}\]]+)/i',
+                '/((?<![a-zA-Z0-9_-])authorization\s*:\s*)(?:digest\s+(?:[a-zA-Z0-9_*-]++[ \t]*+=[ \t]*+' . self::AUTH_PARAM_VALUE_PATTERN . '(?:[ \t]*+,[ \t]*+[a-zA-Z0-9_*-]++[ \t]*+=[ \t]*+' . self::AUTH_PARAM_VALUE_PATTERN . ')*+|[^\s,;\'")}\]]+)|(?:bearer|basic|token|apikey)\s+[^\s,;\'")}\]]+)/i',
                 function (array $matches): string {
                     return $matches[1] . $this->mask;
                 },
@@ -336,6 +354,10 @@ final class Sanitizer
      */
     private function sanitizeObject($value, array $visitedObjects, int $depth)
     {
+        if ($value instanceof Throwable) {
+            return $this->sanitizeThrowable($value, $visitedObjects, $depth);
+        }
+
         if ($depth >= self::MAX_DEPTH) {
             return $this->mask;
         }
@@ -381,6 +403,39 @@ final class Sanitizer
         }
 
         return [];
+    }
+
+    /**
+     * @param array<string, bool> $visitedObjects
+     * @return array<string, mixed>|string
+     */
+    private function sanitizeThrowable(Throwable $exception, array $visitedObjects, int $depth)
+    {
+        if ($depth >= self::MAX_DEPTH) {
+            return $this->mask;
+        }
+
+        $objectId = spl_object_hash($exception);
+        if (isset($visitedObjects[$objectId])) {
+            return '[Circular]';
+        }
+
+        $visitedObjects[$objectId] = true;
+
+        $sanitized = [
+            'type' => \get_class($exception),
+            'message' => $this->sanitizeString($exception->getMessage()),
+            'code' => $exception->getCode(),
+            'file' => $exception->getFile(),
+            'line' => $exception->getLine(),
+        ];
+
+        $previous = $exception->getPrevious();
+        if ($previous !== null) {
+            $sanitized['previous'] = $this->sanitizeThrowable($previous, $visitedObjects, $depth + 1);
+        }
+
+        return $sanitized;
     }
 
     private function shouldMaskKey(string $key, bool $headerMode): bool
@@ -464,7 +519,7 @@ final class Sanitizer
         $result = [];
 
         foreach (array_merge($fields, $headers) as $name) {
-            if (strpos($name, '-') !== false) {
+            if ($name !== 'set-cookie' && strpos($name, '-') !== false) {
                 $result[] = $name;
             }
         }

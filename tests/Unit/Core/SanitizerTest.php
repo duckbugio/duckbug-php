@@ -113,6 +113,50 @@ final class SanitizerTest extends TestCase
             '{"header": "Cookie: ***"}',
             $sanitizer->sanitizeString('{"header": "Cookie: session_id=\\"my_secret\\"; theme=dark"}')
         );
+        self::assertSame(
+            'Set-Cookie: ***; Path=/; HttpOnly',
+            $sanitizer->sanitizeString('Set-Cookie: session_id="my_secret"; Path=/; HttpOnly')
+        );
+        self::assertSame(
+            'Set-Cookie: ***; Path=/; HttpOnly; Secure',
+            $sanitizer->sanitizeString('Set-Cookie: session_id=abc123; Path=/; HttpOnly; Secure')
+        );
+        self::assertSame(
+            'Set-Cookie: ***; Path=/',
+            $sanitizer->sanitizeString('Set-Cookie: session_id="my\\"secret"; Path=/')
+        );
+        self::assertSame(
+            '{"header": "Set-Cookie: ***; Path=/; HttpOnly"}',
+            $sanitizer->sanitizeString('{"header": "Set-Cookie: session_id=\\"my_secret\\"; Path=/; HttpOnly"}')
+        );
+        self::assertSame(
+            'Set-Cookie: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Set-Cookie: session_id="my_secret"; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            'Authorization: ***',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", realm="test", response="secret_hash"')
+        );
+        self::assertSame(
+            'Authorization: ***',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", realm="http-auth@example.org", uri="/dir/index.html", algorithm=SHA-256, nonce="7ypf/xlj9", nc=00000001, cnonce="f2/wE4", qop=auth, response="secret_hash"')
+        );
+        self::assertSame(
+            'Authorization: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", realm="test", response="secret_hash"; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            '{"header": "Authorization: ***"}',
+            $sanitizer->sanitizeString('{"header": "Authorization: Digest username=\\"Mufasa\\", realm=\\"test\\", response=\\"secret_hash\\""}')
+        );
+        self::assertSame(
+            'Authorization: ***, failed to connect',
+            $sanitizer->sanitizeString('Authorization: Digest username="Mufasa", response="secret_hash", failed to connect')
+        );
+        self::assertSame(
+            '{"dsn":"postgres://admin:***@db.internal:5432/app","email":"alice@example.com"}',
+            $sanitizer->sanitizeString('{"dsn":"postgres://admin:supersecret@db.internal:5432/app","email":"alice@example.com"}')
+        );
     }
 
     public function testSanitizeStringDoesNotCorruptNaturalProseOrComparisons(): void
@@ -129,6 +173,11 @@ final class SanitizerTest extends TestCase
             'Secret configuration missing',
             'Assertion failed: password == expected',
             'RuntimeException: Failed to connect to https://example.com/users/alice@example.com',
+            '{"url":"https://example.com","email":"alice@example.com"}',
+            '{"url":"https://example.com:8443","email":"alice@example.com"}',
+            'https://example.com:8443?email=alice@example.com',
+            'https://example.com?time=12:30&email=alice@example.com',
+            '(https://example.com:8443), contact: alice@example.com',
         ];
 
         foreach ($messages as $message) {
@@ -160,6 +209,18 @@ final class SanitizerTest extends TestCase
         self::assertSame(
             'redis://:***@cache.internal:6379/0?token=***&page=1',
             $sanitizer->sanitizeUrl('redis://:redis_secret@cache.internal:6379/0?token=abc&page=1')
+        );
+        self::assertSame(
+            'https://example.com:8443?email=alice@example.com',
+            $sanitizer->sanitizeUrl('https://example.com:8443?email=alice@example.com')
+        );
+        self::assertSame(
+            'https://example.com?time=12:30&email=alice@example.com',
+            $sanitizer->sanitizeUrl('https://example.com?time=12:30&email=alice@example.com')
+        );
+        self::assertSame(
+            'https://example.com:8443#alice@example.com',
+            $sanitizer->sanitizeUrl('https://example.com:8443#alice@example.com')
         );
     }
 
@@ -290,5 +351,56 @@ final class SanitizerTest extends TestCase
         self::assertSame('[REDACTED]', $result['throwing_stringable']);
         self::assertSame('[REDACTED]', $result['password']);
         self::assertSame('ok', $result['safe']);
+    }
+
+    public function testSanitizeContextSerializesThrowableWithoutLeakingTraceArgs(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'ssn']);
+        $exception = $this->createExceptionWithSensitiveTraceArgs(
+            'alice',
+            'super-secret-pass',
+            '123-45-6789'
+        );
+
+        $result = $sanitizer->sanitizeContext([
+            'exception' => $exception,
+            'error' => new Error('Failed for token=err-secret-tok', 500),
+        ]);
+
+        self::assertIsArray($result['exception']);
+        self::assertSame(RuntimeException::class, $result['exception']['type']);
+        self::assertSame('Login failed with password=***', $result['exception']['message']);
+        self::assertSame(401, $result['exception']['code']);
+        self::assertSame($exception->getFile(), $result['exception']['file']);
+        self::assertSame($exception->getLine(), $result['exception']['line']);
+        self::assertArrayNotHasKey('trace', $result['exception']);
+
+        self::assertIsArray($result['exception']['previous']);
+        self::assertSame(RuntimeException::class, $result['exception']['previous']['type']);
+        self::assertSame('Previous failure token=***', $result['exception']['previous']['message']);
+
+        self::assertIsArray($result['error']);
+        self::assertSame(Error::class, $result['error']['type']);
+        self::assertSame('Failed for token=***', $result['error']['message']);
+        self::assertSame(500, $result['error']['code']);
+
+        $encoded = json_encode($result);
+        self::assertIsString($encoded);
+        self::assertStringNotContainsString('super-secret-pass', $encoded);
+        self::assertStringNotContainsString('super-secret-pa', $encoded);
+        self::assertStringNotContainsString('123-45-6789', $encoded);
+        self::assertStringNotContainsString('prev-secret-tok', $encoded);
+        self::assertStringNotContainsString('err-secret-tok', $encoded);
+        self::assertStringNotContainsString('createExceptionWithSensitiveTraceArgs', $encoded);
+    }
+
+    private function createExceptionWithSensitiveTraceArgs(
+        string $username,
+        string $password,
+        string $ssn
+    ): RuntimeException {
+        $previous = new RuntimeException('Previous failure token=prev-secret-tok', 502);
+
+        return new RuntimeException('Login failed with password=' . $password, 401, $previous);
     }
 }

@@ -522,6 +522,62 @@ final class DuckBugTest extends TestCase
         self::assertSame('GET https://api.test/users?token=***&page=1', $txPayload['spans'][1]['description']);
     }
 
+    public function testThrowableInLogContextAndExtraDoesNotLeakTraceArguments(): void
+    {
+        $provider = new class() implements Provider {
+            /** @var Event|null */
+            public $event;
+
+            public function captureEvent(Event $event): void
+            {
+                $this->event = $event;
+            }
+        };
+
+        $duck = Duck::wake([new ProviderSetup($provider)], ['ssn']);
+        $exception = $this->throwWithSensitiveArgs(
+            'alice',
+            'super-secret-pass',
+            '123-45-6789',
+            'token=tok_sec'
+        );
+
+        $duck->setExtra(['cause' => $exception]);
+        $duck->error('Auth request failed', ['exception' => $exception]);
+
+        self::assertInstanceOf(LogEvent::class, $provider->event);
+        /** @var LogEvent $logEvent */
+        $logEvent = $provider->event;
+        $payload = $logEvent->getPayload();
+
+        self::assertIsArray($payload['context']['exception']);
+        self::assertSame(Exception::class, $payload['context']['exception']['type']);
+        self::assertSame(
+            'Auth failed for password=*** and {"ssn": "***"}',
+            $payload['context']['exception']['message']
+        );
+        self::assertIsArray($payload['context']['exception']['previous']);
+        self::assertSame(
+            'Root cause: api_key=*** Authorization: ***',
+            $payload['context']['exception']['previous']['message']
+        );
+        self::assertIsArray($payload['extra']['cause']);
+        self::assertSame(
+            'Auth failed for password=*** and {"ssn": "***"}',
+            $payload['extra']['cause']['message']
+        );
+
+        $encodedPayload = json_encode($payload);
+        self::assertIsString($encodedPayload);
+        self::assertStringNotContainsString('super-secret-pass', $encodedPayload);
+        self::assertStringNotContainsString('super-secret-pa', $encodedPayload);
+        self::assertStringNotContainsString('123-45-6789', $encodedPayload);
+        self::assertStringNotContainsString('tok_sec', $encodedPayload);
+        self::assertStringNotContainsString('sk_live_999', $encodedPayload);
+        self::assertStringNotContainsString('secret-jwt', $encodedPayload);
+        self::assertStringNotContainsString('throwWithSensitiveArgs', $encodedPayload);
+    }
+
     private function isExceptionArgsIgnored(): bool
     {
         $value = ini_get('zend.exception_ignore_args');
