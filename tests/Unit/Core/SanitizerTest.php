@@ -403,12 +403,14 @@ final class SanitizerTest extends TestCase
                 'https://example.com/login?header=Authorization%3A+Bearer+nested-jwt-secret'
             )
         );
-        self::assertSame(
-            'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Fpage%3D1%26token%3D%2A%2A%2A',
-            $sanitizer->sanitizeUrl(
-                'https://example.com/login?redirect=https://app.example.com/cb?page=1%26token%3Dnested-tok'
-            )
+        $partiallyEncodedNested = $sanitizer->sanitizeUrl(
+            'https://example.com/login?redirect=https://app.example.com/cb?page=1%26token%3Dnested-tok'
         );
+        self::assertSame(
+            'https://example.com/login?redirect=https://app.example.com/cb?page=1%26token%3D%2A%2A%2A',
+            $partiallyEncodedNested
+        );
+        self::assertStringNotContainsString('nested-tok', $partiallyEncodedNested);
         self::assertSame(
             'https://example.com/login?redirect=https%3A%2F%2Fapp.example.com%2Fcb%3Fpage%3D2%26lang%3Den&label=hello%20world&user%5Bname%5D=alice',
             $sanitizer->sanitizeUrl(
@@ -635,6 +637,175 @@ final class SanitizerTest extends TestCase
             'https://example.com/reset?user%5Bnote%5D=https%3A%2F%2Fapp.example.com%2Fcb%3Fpassword%3D%5BREDACTED%5D%26page%3D1',
             $customMaskSanitizer->sanitizeUrl(
                 'https://example.com/reset?user%5Bnote%5D=https%3A%2F%2Fapp.example.com%2Fcb%3Fpassword%3Dpart1%20part2%26page%3D1'
+            )
+        );
+    }
+
+    public function testSanitizeUrlMasksPercentEncodedUserinfoPasswordsWithSpecialCharacters(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token']);
+
+        $cases = [
+            [
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3Amy%20secret%40app.example.com%2Fcb',
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb',
+                ['my%20secret', 'secret'],
+            ],
+            [
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3Amy+secret%40app.example.com%2Fcb',
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb',
+                ['my+secret', 'secret'],
+            ],
+            [
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3Apass%40123%40app.example.com%2Fcb',
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb',
+                ['pass', '123'],
+            ],
+            [
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3Apass%2F123%40app.example.com%2Fcb',
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb',
+                ['pass', '123'],
+            ],
+            [
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3Apass%3F123%40app.example.com%2Fcb%3Ftoken%3Dnested-tok',
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb%3Ftoken%3D%2A%2A%2A',
+                ['pass', '123', 'nested-tok'],
+            ],
+            [
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3Apass%23123%40app.example.com%2Fcb%3Ftoken%3Dnested-tok',
+                'https://example.com/login?redirect=https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb%3Ftoken%3D%2A%2A%2A',
+                ['pass', '123', 'nested-tok'],
+            ],
+            [
+                'https://example.com/login?https%3A%2F%2Fadmin%3Amy%20secret%40app.example.com%2Fcb',
+                'https://example.com/login?https%3A%2F%2Fadmin%3A%2A%2A%2A%40app.example.com%2Fcb',
+                ['secret'],
+            ],
+            [
+                'https://example.com/login?redirect=redis%3A%2F%2F%3Apass%2F123%40cache.internal%3A6379%2F0',
+                'https://example.com/login?redirect=redis%3A%2F%2F%3A%2A%2A%2A%40cache.internal%3A6379%2F0',
+                ['pass', '123'],
+            ],
+        ];
+
+        foreach ($cases as $case) {
+            $sanitized = $sanitizer->sanitizeUrl($case[0]);
+            self::assertSame($case[1], $sanitized);
+            foreach ($case[2] as $leakedFragment) {
+                self::assertStringNotContainsString($leakedFragment, $sanitized);
+            }
+        }
+
+        $safeUrls = [
+            'https://example.com/login?redirect=https%3A%2F%2Fexample.com%3A8443%2Fusers%2Falice%40example.com',
+            'https://example.com/login?redirect=https%3A%2F%2Fexample.com%3A8443%3Femail%3Dalice%40example.com',
+            'https://example.com/login?redirect=https%3A%2F%2Fexample.com%3A8443%23alice%40example.com',
+            'https://example.com/login?redirect=https%3A%2F%2F%5B2001%3Adb8%3A%3A1%5D%3A8443%2Fusers%2Falice%40example.com',
+        ];
+
+        foreach ($safeUrls as $safeUrl) {
+            self::assertSame($safeUrl, $sanitizer->sanitizeUrl($safeUrl));
+        }
+    }
+
+    public function testSanitizeUrlMasksUnencodedNestedUrlsWithSpecialCharactersInSecrets(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token']);
+
+        $commaNested = $sanitizer->sanitizeUrl(
+            'https://example.com/login?redirect=https://app.example.com/cb?password=pass,123&page=2'
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https://app.example.com/cb?password=***&page=2',
+            $commaNested
+        );
+        self::assertStringNotContainsString('pass,', $commaNested);
+        self::assertStringNotContainsString('123', $commaNested);
+
+        $parenRelativeNested = $sanitizer->sanitizeUrl(
+            'https://example.com/login?redirect=/cb?token=tok)secret&page=2'
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=/cb?token=***&page=2',
+            $parenRelativeNested
+        );
+        self::assertStringNotContainsString('secret', $parenRelativeNested);
+
+        $quoteNested = $sanitizer->sanitizeUrl(
+            "https://example.com/login?redirect=https://app.example.com/cb?password=pass'123&page=2"
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https://app.example.com/cb?password=***&page=2',
+            $quoteNested
+        );
+        self::assertStringNotContainsString('123', $quoteNested);
+
+        $spaFragmentNested = $sanitizer->sanitizeUrl(
+            'https://example.com/app#/login?redirect=https://app.example.com/cb?password=pass,123'
+        );
+        self::assertSame(
+            'https://example.com/app#/login?redirect=https://app.example.com/cb?password=***',
+            $spaFragmentNested
+        );
+        self::assertStringNotContainsString('123', $spaFragmentNested);
+
+        $wholePairUrl = $sanitizer->sanitizeUrl(
+            'https://example.com/login?https://app.example.com/cb?password=pass,123&page=2'
+        );
+        self::assertSame(
+            'https://example.com/login?https://app.example.com/cb?password=***&page=2',
+            $wholePairUrl
+        );
+        self::assertStringNotContainsString('123', $wholePairUrl);
+
+        $queryPartUrl = $sanitizer->sanitizeUrl(
+            'https://example.com/login?https://admin:pass,123@app.example.com/cb'
+        );
+        self::assertSame(
+            'https://example.com/login?https://admin:***@app.example.com/cb',
+            $queryPartUrl
+        );
+        self::assertStringNotContainsString('123', $queryPartUrl);
+
+        $customMaskSanitizer = new Sanitizer(['password', 'token'], ['authorization', 'cookie'], '[REDACTED]');
+        self::assertSame(
+            'https://example.com/login?redirect=https://app.example.com/cb?password=[REDACTED]&page=2',
+            $customMaskSanitizer->sanitizeUrl(
+                'https://example.com/login?redirect=https://app.example.com/cb?password=pass,123&page=2'
+            )
+        );
+    }
+
+    public function testSanitizeUrlDoesNotDoubleEncodeValueOrSplitEncodedKeyEqualsInQueryPairs(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token']);
+
+        self::assertSame(
+            'https://example.com/reset?x-api-key%3A%2A%2A%2A%20note=hello%20world',
+            $sanitizer->sanitizeUrl('https://example.com/reset?x-api-key%3Asecret%20note=hello%20world')
+        );
+
+        self::assertSame(
+            'https://example.com/reset?x-api-key%3A%2A%2A%2A%20note=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3D%2A%2A%2A',
+            $sanitizer->sanitizeUrl(
+                'https://example.com/reset?x-api-key%3Asecret%20note=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3Dnested-tok'
+            )
+        );
+
+        self::assertSame(
+            'https://example.com/reset?password%3D%2A%2A%2A%20note=hello%20world',
+            $sanitizer->sanitizeUrl('https://example.com/reset?password%3Dsecret%20note=hello%20world')
+        );
+
+        self::assertSame(
+            'https://example.com/reset?flag%3D1%3Btoken=%2A%2A%2A',
+            $sanitizer->sanitizeUrl('https://example.com/reset?flag%3D1%3Btoken=semi-tok')
+        );
+
+        self::assertSame(
+            'https://example.com/reset?a%3D1%20x-api-key%3A%2A%2A%2A%20note=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3D%2A%2A%2A',
+            $sanitizer->sanitizeUrl(
+                'https://example.com/reset?a%3D1%20x-api-key%3Asecret%20note=https%3A%2F%2Fapp.example.com%2Fcb%3Ftoken%3Dnested-tok'
             )
         );
     }
