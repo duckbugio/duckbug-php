@@ -85,12 +85,8 @@ jobs:
       - name: Lint
         run: composer lint
 
-      - name: PHP CS Fixer
-        run: composer php-cs-fixer fix -- --dry-run --diff
-
-      - name: Psalm
-        run: composer psalm
-
+      # Code style and Psalm run in the DEV workflow on the minimum PHP version. Their unpinned
+      # releases for PHP 8.4 apply other rules to the same code.
       - name: Unit tests
         run: composer test
 
@@ -150,6 +146,11 @@ jobs:
       - name: Validate package manifest
         run: composer validate --strict --no-check-lock composer.json
         working-directory: ${{ matrix.package.path }}
+
+      # The packages require the core as dev-main from a path repository, and Composer names its
+      # version after the checked-out branch. A pull request is checked out without one.
+      - name: Name the checkout for the core package version
+        run: git checkout -B main
 
       - name: Install package dependencies
         run: composer update --no-progress --no-interaction --prefer-dist
