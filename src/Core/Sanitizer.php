@@ -529,7 +529,7 @@ final class Sanitizer
     {
         $placeholder = $this->createMaskPlaceholder($sanitized);
         $protected = $this->protectMask($sanitized, $placeholder);
-        if (strpos($protected, '%') === false) {
+        if (!$this->hasUrlEncoding($protected)) {
             return $sanitized;
         }
 
@@ -584,7 +584,7 @@ final class Sanitizer
 
         $placeholder = $this->createMaskPlaceholder($sanitizedPair);
         $protectedPair = $this->protectMask($sanitizedPair, $placeholder);
-        if (strpos($protectedPair, '%') === false) {
+        if (!$this->hasUrlEncoding($protectedPair)) {
             return $sanitizedPair;
         }
 
@@ -597,7 +597,7 @@ final class Sanitizer
         $protectedValue = $protectedEqPos + 1 < \strlen($protectedPair)
             ? substr($protectedPair, $protectedEqPos + 1)
             : '';
-        $hasEncodedValue = strpos($protectedValue, '%') !== false;
+        $hasEncodedValue = $this->hasUrlEncoding($protectedValue);
         $decodedValueAfterPass = $this->restoreMask($protectedValue, $placeholder);
 
         $result = $sanitizedPair;
@@ -627,7 +627,7 @@ final class Sanitizer
             }
         }
 
-        if (strpos($protectedKey, '%') !== false) {
+        if ($this->hasUrlEncoding($protectedKey)) {
             $decodedKeyResult = $this->sanitizeEncodedKeyQueryPair(
                 $result,
                 $rawKey,
@@ -658,7 +658,7 @@ final class Sanitizer
         }
 
         $protectedKey = substr($protectedResult, 0, $eqPos);
-        if (strpos($protectedKey, '%') === false) {
+        if (!$this->hasUrlEncoding($protectedKey)) {
             return null;
         }
 
@@ -681,7 +681,14 @@ final class Sanitizer
 
         if ($step1Result['text'] !== $keyOnlyBaseline) {
             if (!$step1Result['hasPair']) {
-                return rawurlencode($step1Result['text']);
+                return $this->sanitizeMergedEncodedKeyResult(
+                    $step1Result['text'],
+                    $decodedProtectedKey,
+                    $keyOnlyPlaceholder,
+                    $decodedValueAfterPass,
+                    $hasEncodedValue,
+                    $urlDepth
+                );
             }
 
             $step1Key = $step1Result['key'];
@@ -689,7 +696,7 @@ final class Sanitizer
             $step1ValuePlaceholder = $this->createMaskPlaceholder($step1Value);
             $protectedStep1Value = $this->protectMask($step1Value, $step1ValuePlaceholder);
 
-            if (!$hasEncodedValue || strpos($protectedStep1Value, '%') === false) {
+            if (!$hasEncodedValue || !$this->hasUrlEncoding($protectedStep1Value)) {
                 $encodedValue = $step1Value !== $originalValue ? rawurlencode($step1Value) : $step1Value;
 
                 return $this->encodeQueryKey($step1Key, $originalRawKey) . '=' . $encodedValue;
@@ -755,6 +762,61 @@ final class Sanitizer
         }
 
         return null;
+    }
+
+    private function sanitizeMergedEncodedKeyResult(
+        string $step1Text,
+        string $decodedProtectedKey,
+        ?string $keyOnlyPlaceholder,
+        string $decodedValueAfterPass,
+        bool $hasEncodedValue,
+        int $urlDepth
+    ): string {
+        $step1Placeholder = $this->createMaskPlaceholder($step1Text);
+        $protectedStep1Text = $this->protectMask($step1Text, $step1Placeholder);
+        if (!$hasEncodedValue || !$this->hasUrlEncoding($protectedStep1Text)) {
+            return rawurlencode($step1Text);
+        }
+
+        $decodedProtectedStep1 = urldecode($protectedStep1Text);
+        $step1DecodedBaseline = $this->restoreMask($decodedProtectedStep1, $step1Placeholder);
+        $sanitizedStep1Text = $this->sanitizeDecodedSegment(
+            $decodedProtectedStep1,
+            $step1Placeholder,
+            $urlDepth,
+            false
+        );
+        if ($sanitizedStep1Text === $this->mask && $step1DecodedBaseline !== $this->mask) {
+            return $this->mask;
+        }
+
+        $bestText = $sanitizedStep1Text !== $step1DecodedBaseline ? $sanitizedStep1Text : $step1Text;
+        $bestUnmaskedLength = $this->unmaskedLength($sanitizedStep1Text);
+
+        $decodedKey = $this->restoreMask($decodedProtectedKey, $keyOnlyPlaceholder);
+        $fullyDecodedBaseline = $decodedKey . '=' . $decodedValueAfterPass;
+        $fullPlaceholder = $this->createMaskPlaceholder($fullyDecodedBaseline);
+        $protectedFullKey = $this->protectMask($decodedKey, $fullPlaceholder);
+        $protectedFullValue = $this->protectMask($decodedValueAfterPass, $fullPlaceholder);
+
+        $fullResult = $this->sanitizeDecodedPairParts(
+            $protectedFullKey,
+            $protectedFullValue,
+            $fullPlaceholder,
+            $urlDepth
+        );
+        if ($fullResult['failedClosed']) {
+            return $this->mask;
+        }
+
+        if (
+            $fullResult['text'] !== $fullyDecodedBaseline
+            && $this->unmaskedLength($fullResult['text']) < $bestUnmaskedLength
+        ) {
+            return rawurlencode($fullResult['text']);
+        }
+
+        return rawurlencode($bestText);
     }
 
     private function sanitizeDecodedSegment(
@@ -850,12 +912,12 @@ final class Sanitizer
         }
 
         if ($activePlaceholder === null) {
-            $activePlaceholder = $this->createMaskPlaceholder($sanitizedKey . '=' . $sanitizedValue);
+            $activePlaceholder = $this->createMaskPlaceholder($sanitizedKey . '=' . $sanitizedValue . '=' . $protectedKey);
         }
 
         $protectedSanitizedKey = $this->protectMask($sanitizedKey, $activePlaceholder);
         $protectedSanitizedValue = $this->protectMask($sanitizedValue, $activePlaceholder);
-        $combined = $protectedSanitizedKey . '=' . $protectedSanitizedValue;
+        $combined = $this->protectMask($protectedKey, $activePlaceholder) . '=' . $protectedSanitizedValue;
 
         $sanitizedCombined = $this->sanitizeString($combined);
         if (
@@ -1076,6 +1138,20 @@ final class Sanitizer
     private function encodeQueryKey(string $decodedKey, string $originalRawKey): string
     {
         return $decodedKey === urldecode($originalRawKey) ? $originalRawKey : rawurlencode($decodedKey);
+    }
+
+    private function hasUrlEncoding(string $value): bool
+    {
+        return strpos($value, '%') !== false || strpos($value, '+') !== false;
+    }
+
+    private function unmaskedLength(string $value): int
+    {
+        if ($this->mask === '') {
+            return \strlen($value);
+        }
+
+        return \strlen(str_replace($this->mask, '', $value));
     }
 
     private function sanitizeUrlFragment(string $fragment, int $urlDepth): string

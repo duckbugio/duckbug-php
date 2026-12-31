@@ -810,6 +810,139 @@ final class SanitizerTest extends TestCase
         );
     }
 
+    public function testSanitizeUrlMasksPlusEncodedSecretsInQueryAndFragmentWithoutPercentEncoding(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token']);
+
+        $cases = [
+            [
+                'https://example.com/login?header=Authorization:+Bearer+nested-jwt-secret',
+                'https://example.com/login?header=Authorization%3A%20%2A%2A%2A',
+                ['nested-jwt-secret'],
+            ],
+            [
+                'https://example.com/login?header=Cookie:+session_id=abc123;+theme=dark',
+                'https://example.com/login?header=Cookie:***',
+                ['abc123', 'session_id'],
+            ],
+            [
+                'https://example.com/login?header=Cookie+:+session_id=abc123;+theme=dark',
+                'https://example.com/login?header=Cookie%20%3A%20%2A%2A%2A',
+                ['abc123', 'session_id'],
+            ],
+            [
+                'https://example.com/login?header=Set-Cookie:+session_id=abc123',
+                'https://example.com/login?header=Set-Cookie:***',
+                ['abc123', 'session_id'],
+            ],
+            [
+                'https://example.com/login?header=Set-Cookie+:+session_id=abc123',
+                'https://example.com/login?header=Set-Cookie%20%3A%20%2A%2A%2A',
+                ['abc123', 'session_id'],
+            ],
+            [
+                'https://example.com/login?note=password+=+my-secret',
+                'https://example.com/login?note=password%20%3D%20%2A%2A%2A',
+                ['my-secret'],
+            ],
+            [
+                'https://example.com/login?note=password:+"my-secret"',
+                'https://example.com/login?note=password%3A%20%22%2A%2A%2A%22',
+                ['my-secret'],
+            ],
+            [
+                'https://example.com/login?user%5Bheader%5D=Authorization:+Bearer+nested-jwt-secret',
+                'https://example.com/login?user%5Bheader%5D=Authorization%3A%20%2A%2A%2A',
+                ['nested-jwt-secret'],
+            ],
+            [
+                'https://example.com/login?Authorization:+Bearer+nested-jwt-secret',
+                'https://example.com/login?Authorization%3A%20%2A%2A%2A',
+                ['nested-jwt-secret'],
+            ],
+            [
+                'https://example.com/login#Authorization:+Bearer+nested-jwt-secret',
+                'https://example.com/login#Authorization%3A%20%2A%2A%2A',
+                ['nested-jwt-secret'],
+            ],
+            [
+                'https://example.com/login#header=Authorization:+Bearer+nested-jwt-secret',
+                'https://example.com/login#header=Authorization%3A%20%2A%2A%2A',
+                ['nested-jwt-secret'],
+            ],
+            [
+                'https://example.com/login?Authorization:+Digest+username="alice%20smith",+response=secret_hash',
+                'https://example.com/login?Authorization%3A%20%2A%2A%2A',
+                ['alice', 'smith', 'secret_hash'],
+            ],
+            [
+                'https://example.com/login?Authorization:+Digest+username=alice,+response=secret_hash',
+                'https://example.com/login?Authorization%3A%20%2A%2A%2A',
+                ['alice', 'secret_hash'],
+            ],
+            [
+                'https://example.com/login?Authorization:+Digest+username=alice%20smith',
+                'https://example.com/login?Authorization%3A%20%2A%2A%2A',
+                ['alice', 'smith'],
+            ],
+            [
+                'https://example.com/login?Authorization:+Bearer+secret+note=hello+world',
+                'https://example.com/login?Authorization%3A%20%2A%2A%2A%20note=hello+world',
+                ['secret'],
+            ],
+            [
+                'https://example.com/login?Authorization:+Bearer+tok=123',
+                'https://example.com/login?Authorization%3A%20%2A%2A%2A',
+                ['tok', '123'],
+            ],
+            [
+                'https://example.com/login?flag+password+=+my-secret',
+                'https://example.com/login?flag+password+=%2A%2A%2A',
+                ['my-secret'],
+            ],
+        ];
+
+        foreach ($cases as $case) {
+            $sanitized = $sanitizer->sanitizeUrl($case[0]);
+            self::assertSame($case[1], $sanitized);
+            foreach ($case[2] as $leakedFragment) {
+                self::assertStringNotContainsString($leakedFragment, $sanitized);
+            }
+        }
+
+        $safeUrls = [
+            'https://example.com/search?q=c++&tag=foo+bar',
+            'https://example.com/search?foo+bar=baz+qux#section+1',
+            'https://example.com/login?redirect=https://app.example.com/cb/foo+bar?page=1+2',
+        ];
+
+        foreach ($safeUrls as $safeUrl) {
+            self::assertSame($safeUrl, $sanitizer->sanitizeUrl($safeUrl));
+        }
+
+        $plusMaskSanitizer = new Sanitizer(
+            ['password', 'token'],
+            ['authorization', 'cookie', 'set-cookie', 'x-api-key', 'x-auth-token'],
+            '[+REDACTED+]'
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https://app.example.com/cb?password=[+REDACTED+]',
+            $plusMaskSanitizer->sanitizeUrl(
+                'https://example.com/login?redirect=https://app.example.com/cb?password=my+secret'
+            )
+        );
+        self::assertSame(
+            'https://example.com/login?header=Authorization%3A%20%5B%2BREDACTED%2B%5D',
+            $plusMaskSanitizer->sanitizeUrl(
+                'https://example.com/login?header=Authorization:+Bearer+nested-jwt-secret'
+            )
+        );
+        self::assertSame(
+            'https://example.com/search?q=c++&tag=foo+bar',
+            $plusMaskSanitizer->sanitizeUrl('https://example.com/search?q=c++&tag=foo+bar')
+        );
+    }
+
     public function testSanitizeStringHandlesLargeQuotedSecretsWithoutPcreFailure(): void
     {
         $sanitizer = new Sanitizer(['password']);
