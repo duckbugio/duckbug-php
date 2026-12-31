@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace DuckBug\Tests\Unit\Core;
 
 use DuckBug\Core\Sanitizer;
+use Error;
 use JsonSerializable;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 use stdClass;
 
 /**
@@ -84,8 +86,32 @@ final class SanitizerTest extends TestCase
             $sanitizer->sanitizeString('Cookie: session_id=abc123; theme=dark')
         );
         self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: session_id="my_secret"; theme=dark')
+        );
+        self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: a=1; session_id="my_secret"')
+        );
+        self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: session_id="my\\"secret"; theme=dark')
+        );
+        self::assertSame(
             'Cookie: ***; X-Api-Key: ***',
             $sanitizer->sanitizeString('Cookie: session_id=abc123; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            'Cookie: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Cookie: session_id="my_secret"; X-Api-Key: sk_123')
+        );
+        self::assertSame(
+            '{"header": "Cookie: ***"}',
+            $sanitizer->sanitizeString('{"header": "Cookie: session_id=abc123; theme=dark"}')
+        );
+        self::assertSame(
+            '{"header": "Cookie: ***"}',
+            $sanitizer->sanitizeString('{"header": "Cookie: session_id=\\"my_secret\\"; theme=dark"}')
         );
     }
 
@@ -206,5 +232,63 @@ final class SanitizerTest extends TestCase
         self::assertStringNotContainsString('123-45-6789', $encoded);
         self::assertStringNotContainsString('str-secret', $encoded);
         self::assertStringNotContainsString('cycle-secret', $encoded);
+    }
+
+    public function testSanitizeStringFailsClosedOnPcreError(): void
+    {
+        $sanitizer = new Sanitizer(['password'], ['authorization', 'cookie'], '[REDACTED]');
+        $input = 'https://user:aaaaa https://admin:supersecret@example.com/path';
+
+        self::assertSame(
+            'https://user:aaaaa https://admin:[REDACTED]@example.com/path',
+            $sanitizer->sanitizeString($input)
+        );
+
+        $previousLimit = ini_set('pcre.backtrack_limit', '1');
+
+        try {
+            $sanitizedString = $sanitizer->sanitizeString($input);
+            $sanitizedUrl = $sanitizer->sanitizeUrl($input);
+            $lastError = preg_last_error();
+        } finally {
+            if ($previousLimit !== false) {
+                ini_set('pcre.backtrack_limit', $previousLimit);
+            }
+        }
+
+        self::assertSame(PREG_BACKTRACK_LIMIT_ERROR, $lastError);
+        self::assertSame('[REDACTED]', $sanitizedString);
+        self::assertSame('[REDACTED]', $sanitizedUrl);
+    }
+
+    public function testSanitizeContextMasksObjectsWhenJsonSerializeOrToStringThrows(): void
+    {
+        $sanitizer = new Sanitizer(['password'], ['authorization', 'cookie'], '[REDACTED]');
+
+        $throwingJson = new class() implements JsonSerializable {
+            public function jsonSerialize(): array
+            {
+                throw new RuntimeException('jsonSerialize failed');
+            }
+        };
+
+        $throwingStringable = new class() {
+            public function __toString(): string
+            {
+                throw new Error('__toString failed');
+            }
+        };
+
+        $result = $sanitizer->sanitizeContext([
+            'throwing_json' => $throwingJson,
+            'throwing_stringable' => $throwingStringable,
+            'password' => 'secret-value',
+            'safe' => 'ok',
+        ]);
+
+        self::assertSame('[REDACTED]', $result['throwing_json']);
+        self::assertSame('[REDACTED]', $result['throwing_stringable']);
+        self::assertSame('[REDACTED]', $result['password']);
+        self::assertSame('ok', $result['safe']);
     }
 }

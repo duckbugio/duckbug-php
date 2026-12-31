@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace DuckBug\Core;
 
 use JsonSerializable;
+use Throwable;
 
 final class Sanitizer
 {
     private const MAX_DEPTH = 32;
     private const QUOTED_VALUE_PATTERN = '"[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"|\'[^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+\'';
+    private const COOKIE_VALUE_PATTERN = '(?:"[^"\\\\\r\n;]*+(?:\\\\[^\r\n][^"\\\\\r\n;]*+)*+"|\\\\"[^"\\\\\r\n;]*+\\\\"|[^\s;,\r\n\'")}\]]*+)';
 
     /** @var string[] */
     private $sensitiveFields;
@@ -233,7 +235,7 @@ final class Sanitizer
 
         if ($this->maskCookieHeader && strpos($value, ':') !== false && strpos($value, '=') !== false) {
             $value = $this->replacePattern(
-                '/((?<![a-zA-Z0-9_-])cookie\s*:\s*)(?:[^\s=;,:\r\n\'")}\]]++=[^\s;,\r\n\'")}\]]*+(?:\s*+;\s*+[^\s=;,:\r\n\'")}\]]++=[^\s;,\r\n\'")}\]]*+)*+)/i',
+                '/((?<![a-zA-Z0-9_-])cookie\s*:\s*)(?:[^\s=;,:\r\n\'")}\]]++=' . self::COOKIE_VALUE_PATTERN . '(?:\s*+;\s*+[^\s=;,:\r\n\'")}\]]++=' . self::COOKIE_VALUE_PATTERN . ')*+)/i',
                 function (array $matches): string {
                     return $matches[1] . $this->mask;
                 },
@@ -294,6 +296,7 @@ final class Sanitizer
                 continue;
             }
 
+            /** @psalm-suppress MixedAssignment */
             $data[$key] = $this->sanitizeValue($value, $visitedObjects, $depth + 1);
         }
 
@@ -345,8 +348,12 @@ final class Sanitizer
         $visitedObjects[$objectId] = true;
 
         if ($value instanceof JsonSerializable) {
-            /** @var mixed $serialized */
-            $serialized = $value->jsonSerialize();
+            try {
+                /** @var mixed $serialized */
+                $serialized = $value->jsonSerialize();
+            } catch (Throwable $ignored) {
+                return $this->mask;
+            }
 
             return $this->sanitizeValue($serialized, $visitedObjects, $depth + 1);
         }
@@ -359,9 +366,14 @@ final class Sanitizer
 
         if (method_exists($value, '__toString')) {
             $toString = [$value, '__toString'];
-            if (is_callable($toString)) {
-                /** @var mixed $stringValue */
-                $stringValue = \call_user_func($toString);
+            if (\is_callable($toString)) {
+                try {
+                    /** @var mixed $stringValue */
+                    $stringValue = \call_user_func($toString);
+                } catch (Throwable $ignored) {
+                    return $this->mask;
+                }
+
                 if (\is_string($stringValue)) {
                     return $this->sanitizeString($stringValue);
                 }
@@ -421,7 +433,7 @@ final class Sanitizer
     {
         $result = preg_replace_callback($pattern, $callback, $subject);
 
-        return \is_string($result) ? $result : $subject;
+        return \is_string($result) ? $result : $this->mask;
     }
 
     /**

@@ -723,7 +723,6 @@ final class Client implements LoggerInterface
                 continue;
             }
 
-            /** @var array<array-key, mixed> $tagValues */
             $tagValues = $sanitizedContext[$field];
 
             /** @var mixed $value */
