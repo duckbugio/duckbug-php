@@ -72,6 +72,34 @@ final class PondTest extends TestCase
         }
     }
 
+    public function testGetUrlMasksPasswordAndTokenInQueryAndFragment(): void
+    {
+        $factory = new Psr17Factory();
+        $request = $factory->createServerRequest(
+            'GET',
+            'https://example.com/reset?password=url-pass-secret&token=url-tok-secret&redirect=https://app.example.com/cb?token=nested-url-tok&page=2#token=frag-url-tok&password=frag-url-pass'
+        );
+
+        $pond = Pond::ripple();
+        $pond->setRequest($request);
+
+        try {
+            $url = $pond->getUrl();
+            self::assertSame(
+                'https://example.com/reset?password=***&token=***&redirect=https://app.example.com/cb?token=***&page=2#token=***&password=***',
+                $url
+            );
+            self::assertIsString($url);
+            self::assertStringNotContainsString('url-pass-secret', $url);
+            self::assertStringNotContainsString('url-tok-secret', $url);
+            self::assertStringNotContainsString('nested-url-tok', $url);
+            self::assertStringNotContainsString('frag-url-tok', $url);
+            self::assertStringNotContainsString('frag-url-pass', $url);
+        } finally {
+            $pond->clearRequest();
+        }
+    }
+
     public function testGetHeaders(): void
     {
         $headers = $this->context->getHeaders();

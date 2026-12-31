@@ -12,9 +12,15 @@ use DuckBug\Core\Provider;
 use DuckBug\Core\ProviderSetup;
 use DuckBug\Core\Sanitizer;
 use DuckBug\Duck;
+use DuckBug\HttpClient\HttpClientInterface;
+use DuckBug\HttpClient\TransportResult;
+use DuckBug\Providers\DuckBugProvider;
 use Exception;
 use JsonSerializable;
+use Nyholm\Psr7\Factory\Psr17Factory;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
 use ReflectionMethod;
 use RuntimeException;
 use stdClass;
@@ -521,6 +527,191 @@ final class DuckBugTest extends TestCase
         self::assertSame('***', $txPayload['spans'][0]['data']['pin']);
         self::assertSame('users', $txPayload['spans'][0]['data']['table']);
         self::assertSame('GET https://api.test/users?token=***&page=1', $txPayload['spans'][1]['description']);
+    }
+
+    public function testPasswordAndTokenAreMaskedInBreadcrumbsLogsTransactionsSpansAndUrl(): void
+    {
+        /** @var HttpClientInterface|MockObject $httpClient */
+        $httpClient = $this->createMock(HttpClientInterface::class);
+        /** @var array<string, array<string, mixed>> $sentByType */
+        $sentByType = [];
+
+        $httpClient->expects(self::exactly(3))
+            ->method('send')
+            ->willReturnCallback(static function (string $dsn, string $type, array $data) use (&$sentByType): TransportResult {
+                $sentByType[$type] = $data;
+
+                return new TransportResult(202);
+            });
+
+        $provider = DuckBugProvider::create('https://duckbug.io', false, true, 1, 1, 1);
+        $reflection = new ReflectionClass($provider);
+        $clientProperty = $reflection->getProperty('client');
+        $clientProperty->setAccessible(true);
+        $clientProperty->setValue($provider, $httpClient);
+
+        $duck = Duck::wake([new ProviderSetup($provider)]);
+        $factory = new Psr17Factory();
+        $request = $factory->createServerRequest(
+            'POST',
+            'https://example.com/auth?password=url-pass-1&token=url-tok-1&page=2#token=url-frag-tok-1&password=url-frag-pass-1'
+        );
+
+        $pond = Duck::getPond();
+        $pond->setRequest($request);
+
+        try {
+            $duck->addBreadcrumb([
+                'category' => 'http.client',
+                'message' => 'POST https://api.example.com/login?password=crumb-msg-pass&token=crumb-msg-tok',
+                'data' => [
+                    'password' => 'crumb-data-pass',
+                    'token' => 'crumb-data-tok',
+                    'nested' => [
+                        'password' => 'crumb-nested-pass',
+                        'token' => 'crumb-nested-tok',
+                    ],
+                    'step' => 1,
+                ],
+            ]);
+
+            $duck->quack(new Exception('Checkout failed'), [
+                'password' => 'err-ctx-pass',
+                'token' => 'err-ctx-tok',
+                'safe' => 'err-ok',
+            ]);
+
+            $duck->error('Log auth failure', [
+                'password' => 'log-ctx-pass',
+                'token' => 'log-ctx-tok',
+                'nested' => [
+                    'password' => 'log-nested-pass',
+                    'token' => 'log-nested-tok',
+                ],
+                'dTags' => ['password:log-tag-pass', 'token:log-tag-tok', 'module:auth'],
+                'attempt' => 3,
+            ]);
+
+            $transaction = $duck->startTransaction('POST /auth?password=tx-name-pass&token=tx-name-tok', 'http.server');
+            $transaction->setContext([
+                'password' => 'tx-ctx-pass',
+                'token' => 'tx-ctx-tok',
+                'nested' => [
+                    'password' => 'tx-nested-pass',
+                    'token' => 'tx-nested-tok',
+                ],
+                'dTags' => ['password:tx-tag-pass', 'token:tx-tag-tok', 'module:auth'],
+                'route' => '/auth',
+            ]);
+
+            $span = $transaction->startChild(
+                'http.client',
+                'POST https://api.example.com/token?password=span-desc-pass&token=span-desc-tok&page=1'
+            );
+            $span->setData([
+                'password' => 'span-data-pass',
+                'token' => 'span-data-tok',
+                'nested' => [
+                    'password' => 'span-nested-pass',
+                    'token' => 'span-nested-tok',
+                ],
+                'service' => 'auth',
+            ]);
+            $span->finish('ok');
+            $transaction->finish('ok');
+            $duck->captureTransaction($transaction);
+        } finally {
+            $pond->clearRequest();
+        }
+
+        self::assertArrayHasKey(Event::TYPE_ERROR, $sentByType);
+        self::assertArrayHasKey(Event::TYPE_LOG, $sentByType);
+        self::assertArrayHasKey(Event::TYPE_TRANSACTION, $sentByType);
+
+        $expectedUrl = 'https://example.com/auth?password=***&token=***&page=2#token=***&password=***';
+        $allSecrets = [
+            'url-pass-1',
+            'url-tok-1',
+            'url-frag-tok-1',
+            'url-frag-pass-1',
+            'crumb-msg-pass',
+            'crumb-msg-tok',
+            'crumb-data-pass',
+            'crumb-data-tok',
+            'crumb-nested-pass',
+            'crumb-nested-tok',
+            'err-ctx-pass',
+            'err-ctx-tok',
+            'log-ctx-pass',
+            'log-ctx-tok',
+            'log-nested-pass',
+            'log-nested-tok',
+            'log-tag-pass',
+            'log-tag-tok',
+            'tx-name-pass',
+            'tx-name-tok',
+            'tx-ctx-pass',
+            'tx-ctx-tok',
+            'tx-nested-pass',
+            'tx-nested-tok',
+            'tx-tag-pass',
+            'tx-tag-tok',
+            'span-desc-pass',
+            'span-desc-tok',
+            'span-data-pass',
+            'span-data-tok',
+            'span-nested-pass',
+            'span-nested-tok',
+        ];
+
+        foreach ($sentByType as $type => $payload) {
+            self::assertSame($expectedUrl, $payload['url'], $type);
+            self::assertSame(
+                'POST https://api.example.com/login?password=***&token=***',
+                $payload['breadcrumbs'][0]['message'],
+                $type
+            );
+            self::assertSame('***', $payload['breadcrumbs'][0]['data']['password'], $type);
+            self::assertSame('***', $payload['breadcrumbs'][0]['data']['token'], $type);
+            self::assertSame('***', $payload['breadcrumbs'][0]['data']['nested']['password'], $type);
+            self::assertSame('***', $payload['breadcrumbs'][0]['data']['nested']['token'], $type);
+            self::assertSame(1, $payload['breadcrumbs'][0]['data']['step'], $type);
+
+            $encoded = json_encode($payload);
+            self::assertIsString($encoded);
+            foreach ($allSecrets as $secret) {
+                self::assertStringNotContainsString($secret, $encoded, sprintf('Secret "%s" leaked in %s payload', $secret, $type));
+            }
+        }
+
+        $logPayload = $sentByType[Event::TYPE_LOG];
+        self::assertSame('***', $logPayload['context']['password']);
+        self::assertSame('***', $logPayload['context']['token']);
+        self::assertSame('***', $logPayload['context']['nested']['password']);
+        self::assertSame('***', $logPayload['context']['nested']['token']);
+        self::assertSame(3, $logPayload['context']['attempt']);
+        self::assertContains('password:***', $logPayload['context']['dTags']);
+        self::assertContains('token:***', $logPayload['context']['dTags']);
+        self::assertContains('module:auth', $logPayload['context']['dTags']);
+
+        $txPayload = $sentByType[Event::TYPE_TRANSACTION];
+        self::assertSame('POST /auth?password=***&token=***', $txPayload['transaction']);
+        self::assertSame('***', $txPayload['context']['password']);
+        self::assertSame('***', $txPayload['context']['token']);
+        self::assertSame('***', $txPayload['context']['nested']['password']);
+        self::assertSame('***', $txPayload['context']['nested']['token']);
+        self::assertSame('/auth', $txPayload['context']['route']);
+        self::assertContains('password:***', $txPayload['context']['dTags']);
+        self::assertContains('token:***', $txPayload['context']['dTags']);
+        self::assertSame(
+            'POST https://api.example.com/token?password=***&token=***&page=1',
+            $txPayload['spans'][0]['description']
+        );
+        self::assertSame('***', $txPayload['spans'][0]['data']['password']);
+        self::assertSame('***', $txPayload['spans'][0]['data']['token']);
+        self::assertSame('***', $txPayload['spans'][0]['data']['nested']['password']);
+        self::assertSame('***', $txPayload['spans'][0]['data']['nested']['token']);
+        self::assertSame('auth', $txPayload['spans'][0]['data']['service']);
     }
 
     public function testThrowableInLogContextAndExtraDoesNotLeakTraceArguments(): void

@@ -325,6 +325,48 @@ final class SanitizerTest extends TestCase
         );
     }
 
+    public function testSanitizeUrlMasksEmbeddedSecretsInQueryValuesAndFragments(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token']);
+
+        self::assertSame(
+            'https://example.com/reset?password=***&token=***&page=2',
+            $sanitizer->sanitizeUrl('https://example.com/reset?password=pass-secret&token=tok-secret&page=2')
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https://app.example.com/cb?token=***&page=2',
+            $sanitizer->sanitizeUrl('https://example.com/login?redirect=https://app.example.com/cb?token=nested-tok&page=2')
+        );
+        self::assertSame(
+            'https://example.com/login?redirect=https://admin:***@app.example.com/cb?password=***&page=2',
+            $sanitizer->sanitizeUrl('https://example.com/login?redirect=https://admin:nested-pass@app.example.com/cb?password=nested-pw&page=2')
+        );
+        self::assertSame(
+            'https://example.com/reset?a=1;token=***;password=***',
+            $sanitizer->sanitizeUrl('https://example.com/reset?a=1;token=semi-tok;password=semi-pass')
+        );
+        self::assertSame(
+            'https://example.com/cb#token=***&password=***&state=ok',
+            $sanitizer->sanitizeUrl('https://example.com/cb#token=frag-tok&password=frag-pass&state=ok')
+        );
+        self::assertSame(
+            'https://example.com/cb?page=1#token=***&password=***',
+            $sanitizer->sanitizeUrl('https://example.com/cb?page=1#token=frag-tok2&password=frag-pass2')
+        );
+        self::assertSame(
+            'https://example.com/app#/reset?token=***&password=***&page=1',
+            $sanitizer->sanitizeUrl('https://example.com/app#/reset?token=hash-tok&password=hash-pass&page=1')
+        );
+        self::assertSame(
+            'https://example.com/reset?page=&token=***#',
+            $sanitizer->sanitizeUrl('https://example.com/reset?page=&token=trailing-tok#')
+        );
+        self::assertSame(
+            'https://example.com/reset?',
+            $sanitizer->sanitizeUrl('https://example.com/reset?')
+        );
+    }
+
     public function testSanitizeStringHandlesLargeQuotedSecretsWithoutPcreFailure(): void
     {
         $sanitizer = new Sanitizer(['password']);

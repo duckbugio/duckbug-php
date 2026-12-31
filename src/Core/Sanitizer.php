@@ -176,41 +176,27 @@ final class Sanitizer
                 },
                 $url
             );
-        }
-
-        $queryPos = strpos($url, '?');
-        if ($queryPos === false) {
-            return $url;
-        }
-
-        $prefix = substr($url, 0, $queryPos + 1);
-        $rest = substr($url, $queryPos + 1);
-        $fragmentPos = strpos($rest, '#');
-        $query = $fragmentPos !== false ? substr($rest, 0, $fragmentPos) : $rest;
-        $fragment = $fragmentPos !== false ? substr($rest, $fragmentPos) : '';
-
-        if ($query === '') {
-            return $url;
-        }
-
-        $pairs = explode('&', $query);
-        foreach ($pairs as $index => $pair) {
-            if ($pair === '') {
-                continue;
-            }
-
-            $eqPos = strpos($pair, '=');
-            if ($eqPos === false) {
-                continue;
-            }
-
-            $rawKey = substr($pair, 0, $eqPos);
-            if ($this->isSensitiveQueryKey($rawKey)) {
-                $pairs[$index] = $rawKey . '=' . $this->mask;
+            if ($url === $this->mask) {
+                return $url;
             }
         }
 
-        return $prefix . implode('&', $pairs) . $fragment;
+        $fragmentPos = strpos($url, '#');
+        $withoutFragment = $fragmentPos !== false ? substr($url, 0, $fragmentPos) : $url;
+        $fragment = $fragmentPos !== false ? substr($url, $fragmentPos) : '';
+
+        $queryPos = strpos($withoutFragment, '?');
+        if ($queryPos !== false && $queryPos + 1 < \strlen($withoutFragment)) {
+            $prefix = substr($withoutFragment, 0, $queryPos + 1);
+            $query = substr($withoutFragment, $queryPos + 1);
+            $withoutFragment = $prefix . $this->sanitizeQueryString($query);
+        }
+
+        if (\strlen($fragment) > 1) {
+            $fragment = $this->sanitizeUrlFragment($fragment);
+        }
+
+        return $withoutFragment . $fragment;
     }
 
     public function sanitizeString(string $value): string
@@ -457,6 +443,61 @@ final class Sanitizer
         }
 
         return \in_array($key, $this->sensitiveFields, true);
+    }
+
+    private function sanitizeQueryString(string $query): string
+    {
+        $pairs = explode('&', $query);
+        foreach ($pairs as $index => $pair) {
+            if ($pair === '') {
+                continue;
+            }
+
+            $eqPos = strpos($pair, '=');
+            if ($eqPos === false) {
+                continue;
+            }
+
+            $rawKey = substr($pair, 0, $eqPos);
+            if ($this->isSensitiveQueryKey($rawKey)) {
+                $pairs[$index] = $rawKey . '=' . $this->mask;
+                continue;
+            }
+
+            if ($eqPos + 1 < \strlen($pair)) {
+                $rawValue = substr($pair, $eqPos + 1);
+                $pairs[$index] = $rawKey . '=' . $this->sanitizeString($rawValue);
+            }
+        }
+
+        return implode('&', $pairs);
+    }
+
+    private function sanitizeUrlFragment(string $fragment): string
+    {
+        if (\strlen($fragment) <= 1) {
+            return $fragment;
+        }
+
+        $body = substr($fragment, 1);
+        $queryPos = strpos($body, '?');
+        $eqPos = strpos($body, '=');
+        if ($queryPos !== false && ($eqPos === false || $queryPos < $eqPos)) {
+            if ($queryPos + 1 < \strlen($body)) {
+                $prefix = substr($body, 0, $queryPos + 1);
+                $query = substr($body, $queryPos + 1);
+
+                return '#' . $this->sanitizeString($prefix) . $this->sanitizeQueryString($query);
+            }
+
+            return '#' . $this->sanitizeString($body);
+        }
+
+        if ($eqPos !== false) {
+            return '#' . $this->sanitizeQueryString($body);
+        }
+
+        return '#' . $this->sanitizeString($body);
     }
 
     private function isSensitiveQueryKey(string $rawKey): bool
