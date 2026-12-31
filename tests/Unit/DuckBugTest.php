@@ -12,6 +12,7 @@ use DuckBug\Core\ProviderSetup;
 use DuckBug\Duck;
 use Exception;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 /**
  * @internal
@@ -250,5 +251,109 @@ final class DuckBugTest extends TestCase
         self::assertSame('production', $provider->event->getPayload()['environment']);
         self::assertContains('module:billing', $provider->event->getPayload()['dTags']);
         self::assertSame('req-42', $provider->event->getPayload()['requestId']);
+    }
+
+    public function testEmptyExceptionMessageFallsBackToExceptionClassName(): void
+    {
+        foreach (['', '   '] as $emptyMessage) {
+            $provider = new class() implements Provider {
+                /** @var Event|null */
+                public $event;
+
+                public function captureEvent(Event $event): void
+                {
+                    $this->event = $event;
+                }
+            };
+
+            $duck = Duck::wake([new ProviderSetup($provider)]);
+            $duck->quack(new RuntimeException($emptyMessage));
+
+            self::assertInstanceOf(ErrorEvent::class, $provider->event);
+            /** @var ErrorEvent $errorEvent */
+            $errorEvent = $provider->event;
+            self::assertSame(RuntimeException::class, $errorEvent->getMessage());
+            self::assertSame(RuntimeException::class, $errorEvent->getPayload()['message']);
+        }
+    }
+
+    public function testLogAcceptsCanonicalWarnAndFatalLevels(): void
+    {
+        $cases = [
+            'WARN' => ['flag' => 'enabledWarning', 'normalized' => 'WARN'],
+            'warn' => ['flag' => 'enabledWarning', 'normalized' => 'WARN'],
+            'FATAL' => ['flag' => 'enabledCritical', 'normalized' => 'FATAL'],
+            'fatal' => ['flag' => 'enabledAlert', 'normalized' => 'FATAL'],
+            ' FATAL ' => ['flag' => 'enabledEmergency', 'normalized' => 'FATAL'],
+        ];
+
+        foreach ($cases as $inputLevel => $expected) {
+            $provider = new class() implements Provider {
+                /** @var Event|null */
+                public $event;
+
+                public function captureEvent(Event $event): void
+                {
+                    $this->event = $event;
+                }
+            };
+
+            $setup = new ProviderSetup(
+                $provider,
+                false,
+                false,
+                false,
+                false,
+                $expected['flag'] === 'enabledWarning',
+                false,
+                $expected['flag'] === 'enabledCritical',
+                $expected['flag'] === 'enabledAlert',
+                $expected['flag'] === 'enabledEmergency'
+            );
+
+            $duck = Duck::wake([$setup]);
+            $duck->log($inputLevel, 'spec level message');
+
+            self::assertInstanceOf(LogEvent::class, $provider->event, sprintf('Expected level %s to be captured', $inputLevel));
+            /** @var LogEvent $logEvent */
+            $logEvent = $provider->event;
+            self::assertSame($expected['normalized'], $logEvent->getLevel());
+            self::assertSame($expected['normalized'], $logEvent->getPayload()['level']);
+        }
+    }
+
+    public function testCanonicalWarnAndFatalRespectDisabledFlags(): void
+    {
+        $warnProvider = new class() implements Provider {
+            /** @var Event|null */
+            public $event;
+
+            public function captureEvent(Event $event): void
+            {
+                $this->event = $event;
+            }
+        };
+
+        $duck = Duck::wake([
+            new ProviderSetup($warnProvider, true, true, true, true, false, true, true, true, true),
+        ]);
+        $duck->log('WARN', 'disabled warning');
+        self::assertNull($warnProvider->event);
+
+        $fatalProvider = new class() implements Provider {
+            /** @var Event|null */
+            public $event;
+
+            public function captureEvent(Event $event): void
+            {
+                $this->event = $event;
+            }
+        };
+
+        $duck = Duck::wake([
+            new ProviderSetup($fatalProvider, true, true, true, true, true, true, false, false, false),
+        ]);
+        $duck->log('FATAL', 'disabled fatal');
+        self::assertNull($fatalProvider->event);
     }
 }

@@ -339,7 +339,7 @@ final class Client implements LoggerInterface
     ): array {
         $payload = $this->buildBasePayload($context);
         $payload['time'] = $this->getMicroTime();
-        $payload['message'] = $exception->getMessage();
+        $payload['message'] = $this->resolveErrorMessage($exception);
         $payload['file'] = $exception->getFile();
         $payload['line'] = $exception->getLine();
         $payload['stacktrace'] = $this->extractFrames($exception);
@@ -508,6 +508,13 @@ final class Client implements LoggerInterface
         return $frames;
     }
 
+    private function resolveErrorMessage(Throwable $exception): string
+    {
+        $message = $exception->getMessage();
+
+        return trim($message) !== '' ? $message : \get_class($exception);
+    }
+
     private function formatThrowable(Throwable $exception): string
     {
         return \get_class($exception) . ': ' . $exception->getMessage() . "\n" . $exception->getTraceAsString();
@@ -572,10 +579,12 @@ final class Client implements LoggerInterface
             case 'INFO':
             case 'NOTICE':
                 return 'INFO';
+            case 'WARN':
             case 'WARNING':
                 return 'WARN';
             case 'ERROR':
                 return 'ERROR';
+            case 'FATAL':
             case 'CRITICAL':
             case 'ALERT':
             case 'EMERGENCY':
@@ -596,10 +605,13 @@ final class Client implements LoggerInterface
                 return $setup->enabledInfo;
             case 'NOTICE':
                 return $setup->enabledNotice;
+            case 'WARN':
             case 'WARNING':
                 return $setup->enabledWarning;
             case 'ERROR':
                 return $setup->enabledError;
+            case 'FATAL':
+                return $setup->enabledCritical || $setup->enabledAlert || $setup->enabledEmergency;
             case 'CRITICAL':
                 return $setup->enabledCritical;
             case 'ALERT':

@@ -43,7 +43,7 @@ final class DuckBugLogger extends AbstractLogger
             : null;
 
         $duck->log(
-            strtoupper(trim((string)$level)),
+            self::normalizeLevel($level),
             (string)$message,
             array_merge(
                 DrupalContext::buildEventContext('logger', [
@@ -52,5 +52,41 @@ final class DuckBugLogger extends AbstractLogger
                 ['drupalLogContext' => $context]
             )
         );
+    }
+
+    /**
+     * Drupal's LoggerChannel translates PSR-3 levels to RFC 5424 integers (0-7)
+     * before dispatching to tagged logger services.
+     *
+     * @param mixed $level
+     */
+    private static function normalizeLevel($level): string
+    {
+        if (!\is_int($level) && !\is_string($level)) {
+            return '';
+        }
+
+        $normalized = \is_int($level) ? (string)$level : strtoupper(trim($level));
+
+        switch ($normalized) {
+            case '0':
+                return 'EMERGENCY';
+            case '1':
+                return 'ALERT';
+            case '2':
+                return 'CRITICAL';
+            case '3':
+                return 'ERROR';
+            case '4':
+                return 'WARNING';
+            case '5':
+                return 'NOTICE';
+            case '6':
+                return 'INFO';
+            case '7':
+                return 'DEBUG';
+            default:
+                return $normalized;
+        }
     }
 }
