@@ -206,7 +206,7 @@ final class Client implements LoggerInterface
         bool $handled = true,
         string $mechanism = 'manual'
     ): void {
-        $sanitizedContext = $this->pond->getSanitizer()->sanitizeContext($context);
+        $sanitizedContext = $this->sanitizeEventContext($context, $this->pond->getSanitizer());
         $event = new ErrorEvent(
             $exception,
             $sanitizedContext,
@@ -252,7 +252,7 @@ final class Client implements LoggerInterface
 
         $sanitizer = $this->pond->getSanitizer();
         $sanitizedMessage = $sanitizer->sanitizeString($message);
-        $sanitizedContext = $sanitizer->sanitizeContext($context);
+        $sanitizedContext = $this->sanitizeEventContext($context, $sanitizer);
 
         $event = new LogEvent(
             $normalizedLevel,
@@ -387,7 +387,7 @@ final class Client implements LoggerInterface
             'serverName' => $metadata['serverName'],
             'service' => $metadata['service'],
             'requestId' => $metadata['requestId'],
-            'transaction' => $metadata['transaction'],
+            'transaction' => $metadata['transaction'] !== null ? $sanitizer->sanitizeString($metadata['transaction']) : null,
             'traceId' => $metadata['traceId'],
             'spanId' => $metadata['spanId'],
             'fingerprint' => $metadata['fingerprint'],
@@ -422,6 +422,9 @@ final class Client implements LoggerInterface
 
         foreach ($transaction->getSpans() as $span) {
             $spanPayload = $span->toPayload();
+            if (isset($spanPayload['description']) && \is_string($spanPayload['description'])) {
+                $spanPayload['description'] = $sanitizer->sanitizeString($spanPayload['description']);
+            }
             if (isset($spanPayload['data']) && \is_array($spanPayload['data'])) {
                 /** @var array<string, mixed> $spanData */
                 $spanData = $spanPayload['data'];
@@ -434,10 +437,10 @@ final class Client implements LoggerInterface
 
         $payload['traceId'] = $transaction->getTraceId();
         $payload['spanId'] = $transaction->getSpanId();
-        $payload['transaction'] = $transaction->getName();
+        $payload['transaction'] = $sanitizer->sanitizeString($transaction->getName());
         $payload['op'] = $transaction->getOp();
         $payload['status'] = $transaction->getStatus();
-        $payload['context'] = $transactionContext !== null ? $sanitizer->sanitizeContext($transactionContext) : null;
+        $payload['context'] = $transactionContext !== null ? $this->sanitizeEventContext($transactionContext, $sanitizer) : null;
         $payload['measurements'] = !empty($transaction->getMeasurements()) ? $transaction->getMeasurements() : null;
         $payload['spans'] = !empty($spans) ? $spans : null;
         $payload['startTime'] = $transaction->getStartTimestampMs();
@@ -578,13 +581,16 @@ final class Client implements LoggerInterface
         $argIndex = 0;
 
         /** @var mixed $arg */
-        foreach ($args as $arg) {
+        foreach ($args as $argKey => $arg) {
             $parameterName = $parameters['names'][$argIndex] ?? null;
             if ($parameterName === null && $parameters['variadicIndex'] !== null && $argIndex >= $parameters['variadicIndex']) {
                 $parameterName = $parameters['variadicName'];
             }
 
-            if ($parameterName !== null && $sanitizer->isSensitiveField($parameterName)) {
+            $isSensitiveArg = (\is_string($argKey) && $sanitizer->isSensitiveField($argKey))
+                || ($parameterName !== null && $sanitizer->isSensitiveField($parameterName));
+
+            if ($isSensitiveArg) {
                 $formatted[] = $sanitizer->getMask();
             } else {
                 $formatted[] = $this->formatTraceArgument($arg, $sanitizer);
@@ -609,7 +615,7 @@ final class Client implements LoggerInterface
         ];
 
         $function = isset($frame['function']) && \is_string($frame['function']) ? $frame['function'] : '';
-        if ($function === '' || strpos($function, '{closure}') !== false) {
+        if ($function === '' || strpos($function, '{closure') !== false) {
             return $result;
         }
 
@@ -693,6 +699,44 @@ final class Client implements LoggerInterface
             'sapi' => \PHP_SAPI,
             'os' => PHP_OS,
         ];
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     * @return array<string, mixed>
+     */
+    private function sanitizeEventContext(array $context, Sanitizer $sanitizer): array
+    {
+        $sanitizedContext = $sanitizer->sanitizeContext($context);
+
+        foreach (['dTags', 'tags'] as $field) {
+            if (!isset($sanitizedContext[$field])) {
+                continue;
+            }
+
+            if (\is_string($sanitizedContext[$field])) {
+                $sanitizedContext[$field] = $sanitizer->sanitizeTag($sanitizedContext[$field]);
+                continue;
+            }
+
+            if (!\is_array($sanitizedContext[$field])) {
+                continue;
+            }
+
+            /** @var array<array-key, mixed> $tagValues */
+            $tagValues = $sanitizedContext[$field];
+
+            /** @var mixed $value */
+            foreach ($tagValues as $key => $value) {
+                if (\is_string($value)) {
+                    $tagValues[$key] = $sanitizer->sanitizeTag($value);
+                }
+            }
+
+            $sanitizedContext[$field] = $tagValues;
+        }
+
+        return $sanitizedContext;
     }
 
     /**

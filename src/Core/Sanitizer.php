@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace DuckBug\Core;
 
+use JsonSerializable;
+
 final class Sanitizer
 {
+    private const MAX_DEPTH = 32;
+    private const QUOTED_VALUE_PATTERN = '"[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"|\'[^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+\'';
+
     /** @var string[] */
     private $sensitiveFields;
 
@@ -23,6 +28,9 @@ final class Sanitizer
 
     /** @var bool */
     private $maskAuthorizationHeader;
+
+    /** @var bool */
+    private $maskCookieHeader;
 
     /** @var bool */
     private $maskUrlPassword;
@@ -45,6 +53,8 @@ final class Sanitizer
         );
         $this->maskAuthorizationHeader = \in_array('authorization', $this->sensitiveFields, true)
             || \in_array('authorization', $this->sensitiveHeaderNames, true);
+        $this->maskCookieHeader = \in_array('cookie', $this->sensitiveFields, true)
+            || \in_array('cookie', $this->sensitiveHeaderNames, true);
         $this->maskUrlPassword = \in_array('password', $this->sensitiveFields, true);
     }
 
@@ -144,7 +154,7 @@ final class Sanitizer
 
         if ($this->maskUrlPassword && strpos($url, '://') !== false && strpos($url, '@') !== false) {
             $url = $this->replacePattern(
-                '/([a-z][a-z0-9+.-]*:\/\/[^\/\s:@]+:)([^\/\s@]+)(@)/i',
+                '/([a-z][a-z0-9+.-]*:\/\/[^\/\s:@]*:)([^\/\s@]+)(@)/i',
                 function (array $matches): string {
                     return $matches[1] . $this->mask . $matches[3];
                 },
@@ -195,7 +205,7 @@ final class Sanitizer
 
         if ($this->maskUrlPassword && strpos($value, '://') !== false && strpos($value, '@') !== false) {
             $value = $this->replacePattern(
-                '/([a-z][a-z0-9+.-]*:\/\/[^\/\s:@]+:)([^\/\s@]+)(@)/i',
+                '/([a-z][a-z0-9+.-]*:\/\/[^\/\s:@]*:)([^\/\s@]+)(@)/i',
                 function (array $matches): string {
                     return $matches[1] . $this->mask . $matches[3];
                 },
@@ -205,7 +215,7 @@ final class Sanitizer
 
         if ($this->fieldPattern !== null) {
             $value = $this->replacePattern(
-                '/((["\'])(?:' . $this->fieldPattern . ')\2\s*(?::|=>)\s*)("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|[^\s,;\[\]{}]+)/i',
+                '/((["\'])(?:' . $this->fieldPattern . ')\2\s*(?::|=>)\s*)(' . self::QUOTED_VALUE_PATTERN . '|[^\s,;\[\]{}]+)/i',
                 function (array $matches): string {
                     return $matches[1] . $this->maskFormattedValue($matches[3]);
                 },
@@ -213,22 +223,32 @@ final class Sanitizer
             );
 
             $value = $this->replacePattern(
-                '/((?<![a-zA-Z0-9_-])(?:' . $this->fieldPattern . ')\s*:\s*)("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\')/i',
+                '/((?<![a-zA-Z0-9_-])(?:' . $this->fieldPattern . ')\s*:\s*)(' . self::QUOTED_VALUE_PATTERN . ')/i',
                 function (array $matches): string {
                     return $matches[1] . $this->maskFormattedValue($matches[2]);
                 },
                 $value
             );
+        }
 
-            if (strpos($value, '=') !== false) {
-                $value = $this->replacePattern(
-                    '/((?<![a-zA-Z0-9_-])(?:' . $this->fieldPattern . ')\]?\s*=(?!=)\s*)("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|[^\s&;,\'")}\]]+)/i',
-                    function (array $matches): string {
-                        return $matches[1] . $this->maskFormattedValue($matches[2]);
-                    },
-                    $value
-                );
-            }
+        if ($this->maskCookieHeader && strpos($value, ':') !== false && strpos($value, '=') !== false) {
+            $value = $this->replacePattern(
+                '/((?<![a-zA-Z0-9_-])cookie\s*:\s*)(?:[^\s=;,:\r\n\'")}\]]++=[^\s;,\r\n\'")}\]]*+(?:\s*+;\s*+[^\s=;,:\r\n\'")}\]]++=[^\s;,\r\n\'")}\]]*+)*+)/i',
+                function (array $matches): string {
+                    return $matches[1] . $this->mask;
+                },
+                $value
+            );
+        }
+
+        if ($this->fieldPattern !== null && strpos($value, '=') !== false) {
+            $value = $this->replacePattern(
+                '/((?:(?<![a-zA-Z0-9_-])|(?<=%5[bB]))(?:' . $this->fieldPattern . ')(?:\]|%5[dD])?+(?:(?:\[|%5[bB])(?:[^\]\[\s&=;,\'")}\]%]++|%(?!5[bBdD]))*+(?:\]|%5[dD]))*+\s*=(?!=)\s*)(' . self::QUOTED_VALUE_PATTERN . '|[^\s&;,\'")}\]]+)/i',
+                function (array $matches): string {
+                    return $matches[1] . $this->maskFormattedValue($matches[2]);
+                },
+                $value
+            );
         }
 
         if ($this->maskAuthorizationHeader && strpos($value, ':') !== false) {
@@ -243,7 +263,7 @@ final class Sanitizer
 
         if ($this->hyphenatedHeaderPattern !== null && strpos($value, ':') !== false) {
             $value = $this->replacePattern(
-                '/((?<![a-zA-Z0-9_-])(?:' . $this->hyphenatedHeaderPattern . ')\s*:\s*)("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|[^\s,;\'")}\]]+)/i',
+                '/((?<![a-zA-Z0-9_-])(?:' . $this->hyphenatedHeaderPattern . ')\s*:\s*)(' . self::QUOTED_VALUE_PATTERN . '|[^\s,;\'")}\]]+)/i',
                 function (array $matches): string {
                     return $matches[1] . $this->maskFormattedValue($matches[2]);
                 },
@@ -256,10 +276,15 @@ final class Sanitizer
 
     /**
      * @param array<array-key, mixed> $data
+     * @param array<string, bool> $visitedObjects
      * @return array<array-key, mixed>
      */
-    private function sanitizeArray(array $data, bool $headerMode): array
+    private function sanitizeArray(array $data, bool $headerMode, array $visitedObjects = [], int $depth = 0): array
     {
+        if ($depth >= self::MAX_DEPTH) {
+            return [];
+        }
+
         /** @var mixed $value */
         foreach ($data as $key => $value) {
             $normalizedKey = \is_string($key) ? strtolower(trim($key)) : '';
@@ -269,17 +294,81 @@ final class Sanitizer
                 continue;
             }
 
-            if (\is_array($value)) {
-                $data[$key] = $this->sanitizeArray($value, false);
-                continue;
-            }
-
-            if (\is_string($value)) {
-                $data[$key] = $this->sanitizeString($value);
-            }
+            $data[$key] = $this->sanitizeValue($value, $visitedObjects, $depth + 1);
         }
 
         return $data;
+    }
+
+    /**
+     * @param mixed $value
+     * @param array<string, bool> $visitedObjects
+     * @return mixed
+     */
+    private function sanitizeValue($value, array $visitedObjects, int $depth)
+    {
+        if (\is_array($value)) {
+            if ($depth >= self::MAX_DEPTH) {
+                return $this->mask;
+            }
+
+            return $this->sanitizeArray($value, false, $visitedObjects, $depth);
+        }
+
+        if (\is_string($value)) {
+            return $this->sanitizeString($value);
+        }
+
+        if (\is_object($value)) {
+            return $this->sanitizeObject($value, $visitedObjects, $depth);
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param object $value
+     * @param array<string, bool> $visitedObjects
+     * @return mixed
+     */
+    private function sanitizeObject($value, array $visitedObjects, int $depth)
+    {
+        if ($depth >= self::MAX_DEPTH) {
+            return $this->mask;
+        }
+
+        $objectId = spl_object_hash($value);
+        if (isset($visitedObjects[$objectId])) {
+            return '[Circular]';
+        }
+
+        $visitedObjects[$objectId] = true;
+
+        if ($value instanceof JsonSerializable) {
+            /** @var mixed $serialized */
+            $serialized = $value->jsonSerialize();
+
+            return $this->sanitizeValue($serialized, $visitedObjects, $depth + 1);
+        }
+
+        /** @var array<array-key, mixed> $properties */
+        $properties = $value instanceof self ? [] : get_object_vars($value);
+        if (!empty($properties)) {
+            return $this->sanitizeArray($properties, false, $visitedObjects, $depth + 1);
+        }
+
+        if (method_exists($value, '__toString')) {
+            $toString = [$value, '__toString'];
+            if (is_callable($toString)) {
+                /** @var mixed $stringValue */
+                $stringValue = \call_user_func($toString);
+                if (\is_string($stringValue)) {
+                    return $this->sanitizeString($stringValue);
+                }
+            }
+        }
+
+        return [];
     }
 
     private function shouldMaskKey(string $key, bool $headerMode): bool

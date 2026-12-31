@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace DuckBug\Tests\Unit\Core;
 
 use DuckBug\Core\Sanitizer;
+use JsonSerializable;
 use PHPUnit\Framework\TestCase;
+use stdClass;
 
 /**
  * @internal
@@ -65,6 +67,26 @@ final class SanitizerTest extends TestCase
             'postgres://admin:***@db.internal:5432/app',
             $sanitizer->sanitizeString('postgres://admin:supersecret@db.internal:5432/app')
         );
+        self::assertSame(
+            'redis://:***@cache.internal:6379/0',
+            $sanitizer->sanitizeString('redis://:redis_secret@cache.internal:6379/0')
+        );
+        self::assertSame(
+            'GET https://api.test/v1?user%5Bpassword%5D=***&page=1',
+            $sanitizer->sanitizeString('GET https://api.test/v1?user%5Bpassword%5D=secret&page=1')
+        );
+        self::assertSame(
+            'GET https://api.test/v1?user%5bpassword%5d%5bconfirm%5d=***&page=1',
+            $sanitizer->sanitizeString('GET https://api.test/v1?user%5bpassword%5d%5bconfirm%5d=secret&page=1')
+        );
+        self::assertSame(
+            'Cookie: ***',
+            $sanitizer->sanitizeString('Cookie: session_id=abc123; theme=dark')
+        );
+        self::assertSame(
+            'Cookie: ***; X-Api-Key: ***',
+            $sanitizer->sanitizeString('Cookie: session_id=abc123; X-Api-Key: sk_123')
+        );
     }
 
     public function testSanitizeStringDoesNotCorruptNaturalProseOrComparisons(): void
@@ -77,6 +99,7 @@ final class SanitizerTest extends TestCase
             'Invalid token: expected string',
             'Missing authorization: access denied',
             'Cookie could not be parsed',
+            'Missing cookie: please enable cookies',
             'Secret configuration missing',
             'Assertion failed: password == expected',
             'RuntimeException: Failed to connect to https://example.com/users/alice@example.com',
@@ -108,5 +131,80 @@ final class SanitizerTest extends TestCase
             )
         );
         self::assertSame('https://example.com/test', $sanitizer->sanitizeUrl('https://example.com/test'));
+        self::assertSame(
+            'redis://:***@cache.internal:6379/0?token=***&page=1',
+            $sanitizer->sanitizeUrl('redis://:redis_secret@cache.internal:6379/0?token=abc&page=1')
+        );
+    }
+
+    public function testSanitizeStringHandlesLargeQuotedSecretsWithoutPcreFailure(): void
+    {
+        $sanitizer = new Sanitizer(['password']);
+        $longDoubleQuoted = '{"password": "' . str_repeat('a', 50000) . '\\"' . str_repeat('b', 50000) . '", "user": "alice"}';
+        $longSingleQuoted = "['password' => '" . str_repeat('c', 50000) . "\\'" . str_repeat('d', 50000) . "', 'user' => 'alice']";
+
+        self::assertSame('{"password": "***", "user": "alice"}', $sanitizer->sanitizeString($longDoubleQuoted));
+        self::assertSame("['password' => '***', 'user' => 'alice']", $sanitizer->sanitizeString($longSingleQuoted));
+    }
+
+    public function testSanitizeContextMasksObjectsJsonSerializableStringableAndCycles(): void
+    {
+        $sanitizer = new Sanitizer(['password', 'token', 'ssn']);
+
+        $dto = new stdClass();
+        $dto->password = 'dto-secret';
+        $dto->name = 'alice';
+        $dto->url = 'https://api.test?token=dto-tok';
+
+        $jsonObject = new class() implements JsonSerializable {
+            public function jsonSerialize(): array
+            {
+                return [
+                    'token' => 'json-secret',
+                    'nested' => ['ssn' => '123-45-6789'],
+                    'safe' => 'ok',
+                ];
+            }
+        };
+
+        $stringable = new class() {
+            public function __toString(): string
+            {
+                return 'https://api.test?token=str-secret';
+            }
+        };
+
+        $cyclic = new stdClass();
+        $cyclic->password = 'cycle-secret';
+        $cyclic->self = $cyclic;
+
+        $result = $sanitizer->sanitizeContext([
+            'dto' => $dto,
+            'dto_copy' => $dto,
+            'json' => $jsonObject,
+            'stringable' => $stringable,
+            'cyclic' => $cyclic,
+        ]);
+
+        self::assertSame('***', $result['dto']['password']);
+        self::assertSame('alice', $result['dto']['name']);
+        self::assertSame('https://api.test?token=***', $result['dto']['url']);
+        self::assertSame('***', $result['dto_copy']['password']);
+        self::assertSame('alice', $result['dto_copy']['name']);
+        self::assertSame('***', $result['json']['token']);
+        self::assertSame('***', $result['json']['nested']['ssn']);
+        self::assertSame('ok', $result['json']['safe']);
+        self::assertSame('https://api.test?token=***', $result['stringable']);
+        self::assertSame('***', $result['cyclic']['password']);
+        self::assertSame('[Circular]', $result['cyclic']['self']);
+
+        $encoded = json_encode($result);
+        self::assertIsString($encoded);
+        self::assertStringNotContainsString('dto-secret', $encoded);
+        self::assertStringNotContainsString('dto-tok', $encoded);
+        self::assertStringNotContainsString('json-secret', $encoded);
+        self::assertStringNotContainsString('123-45-6789', $encoded);
+        self::assertStringNotContainsString('str-secret', $encoded);
+        self::assertStringNotContainsString('cycle-secret', $encoded);
     }
 }

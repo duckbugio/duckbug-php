@@ -4,14 +4,19 @@ declare(strict_types=1);
 
 namespace Unit;
 
+use DuckBug\Core\Client;
 use DuckBug\Core\ErrorEvent;
 use DuckBug\Core\Event;
 use DuckBug\Core\LogEvent;
 use DuckBug\Core\Provider;
 use DuckBug\Core\ProviderSetup;
+use DuckBug\Core\Sanitizer;
 use DuckBug\Duck;
 use Exception;
+use JsonSerializable;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
+use stdClass;
 
 /**
  * @internal
@@ -264,20 +269,35 @@ final class DuckBugTest extends TestCase
             }
         };
 
+        $extraObject = new stdClass();
+        $extraObject->password = 'obj-secret';
+        $extraObject->safe = 'visible';
+
+        $dtoObject = new class() implements JsonSerializable {
+            public function jsonSerialize(): array
+            {
+                return [
+                    'token' => 'dto-token',
+                    'safe' => 'ok',
+                ];
+            }
+        };
+
         $duck = Duck::wake([new ProviderSetup($provider)], ['ssn', 'credit_card']);
         $duck
             ->setTag('password', 'scope-pass')
             ->setTag('module', 'billing')
             ->setUser(['id' => 7, 'email' => 'user@example.com', 'token' => 'user-token', 'ssn' => '123-45-6789'])
-            ->setExtra(['api_key' => 'extra-key', 'nested' => ['credit_card' => '4111-1111'], 'safe' => 'ok'])
+            ->setExtra(['api_key' => 'extra-key', 'nested' => ['credit_card' => '4111-1111'], 'obj' => $extraObject, 'safe' => 'ok'])
             ->addBreadcrumb(['message' => 'Submit payment', 'data' => ['password' => 'crumb-pass', 'step' => 1]]);
 
         $duck->quack(new Exception('Payment failed'), [
             'password' => 'ctx-pass',
             'credit_card' => '4111-2222',
             'nested' => ['ssn' => '999-99-9999', 'token' => 'ctx-token', 'safe' => 'keep'],
+            'dto' => $dtoObject,
             'tags' => ['secret' => 'tag-secret', 'region' => 'eu'],
-            'dTags' => ['ssn:direct-ssn'],
+            'dTags' => ['ssn:direct-ssn', 'password:inline-pass'],
         ]);
 
         self::assertInstanceOf(ErrorEvent::class, $provider->event);
@@ -290,14 +310,26 @@ final class DuckBugTest extends TestCase
         self::assertSame('***', $errorEvent->getContext()['nested']['ssn']);
         self::assertSame('***', $errorEvent->getContext()['nested']['token']);
         self::assertSame('keep', $errorEvent->getContext()['nested']['safe']);
+        self::assertContains('ssn:***', $errorEvent->getContext()['dTags']);
+        self::assertNotContains('ssn:direct-ssn', $errorEvent->getContext()['dTags']);
+        self::assertContains('password:***', $errorEvent->getContext()['dTags']);
+        self::assertNotContains('password:inline-pass', $errorEvent->getContext()['dTags']);
 
         self::assertSame('***', $payload['context']['password']);
         self::assertSame('***', $payload['context']['credit_card']);
+        self::assertSame('***', $payload['context']['dto']['token']);
+        self::assertSame('ok', $payload['context']['dto']['safe']);
+        self::assertContains('ssn:***', $payload['context']['dTags']);
+        self::assertNotContains('ssn:direct-ssn', $payload['context']['dTags']);
+        self::assertContains('password:***', $payload['context']['dTags']);
+        self::assertNotContains('password:inline-pass', $payload['context']['dTags']);
         self::assertSame('***', $payload['user']['token']);
         self::assertSame('***', $payload['user']['ssn']);
         self::assertSame('user@example.com', $payload['user']['email']);
         self::assertSame('***', $payload['extra']['api_key']);
         self::assertSame('***', $payload['extra']['nested']['credit_card']);
+        self::assertSame('***', $payload['extra']['obj']['password']);
+        self::assertSame('visible', $payload['extra']['obj']['safe']);
         self::assertSame('ok', $payload['extra']['safe']);
         self::assertSame('***', $payload['breadcrumbs'][0]['data']['password']);
         self::assertSame(1, $payload['breadcrumbs'][0]['data']['step']);
@@ -309,6 +341,13 @@ final class DuckBugTest extends TestCase
         self::assertContains('region:eu', $payload['dTags']);
         self::assertNotContains('password:scope-pass', $payload['dTags']);
         self::assertNotContains('ssn:direct-ssn', $payload['dTags']);
+
+        $encodedPayload = json_encode($payload);
+        self::assertIsString($encodedPayload);
+        self::assertStringNotContainsString('obj-secret', $encodedPayload);
+        self::assertStringNotContainsString('dto-token', $encodedPayload);
+        self::assertStringNotContainsString('direct-ssn', $encodedPayload);
+        self::assertStringNotContainsString('inline-pass', $encodedPayload);
     }
 
     public function testSensitiveFieldsSanitizeExceptionMessageCausesAndStacktrace(): void
@@ -328,7 +367,7 @@ final class DuckBugTest extends TestCase
             'alice',
             'super-secret-pass',
             '123-45-6789',
-            'https://api.test?token=tok_secret&page=1'
+            'token=tok_sec'
         );
 
         $duck->quack($exception);
@@ -354,10 +393,70 @@ final class DuckBugTest extends TestCase
         $traceString = $errorEvent->getStacktraceAsString();
         self::assertStringNotContainsString('super-secret-pass', $traceString);
         self::assertStringNotContainsString('123-45-6789', $traceString);
-        self::assertStringNotContainsString('tok_secret', $traceString);
-        self::assertStringContainsString("'alice'", $traceString);
+        self::assertStringNotContainsString('tok_sec', $traceString);
         self::assertStringContainsString('throwWithSensitiveArgs(', $traceString);
         self::assertStringContainsString('***', $traceString);
+
+        if (!$this->isExceptionArgsIgnored()) {
+            self::assertStringContainsString("'alice'", $traceString);
+            self::assertStringContainsString("'token=***'", $traceString);
+        }
+    }
+
+    public function testTraceArgumentsMaskNamedVariadicArgsAndHandlePhp84Closures(): void
+    {
+        $client = new Client();
+        $sanitizer = new Sanitizer(['password', 'token']);
+        $method = new ReflectionMethod(Client::class, 'formatTraceArguments');
+        $method->setAccessible(true);
+
+        $variadicResult = $method->invoke(
+            $client,
+            ['class' => self::class, 'function' => 'throwWithVariadicArgs'],
+            ['login', 'password' => 'variadic-secret', 'note' => 'token=tok_sec'],
+            $sanitizer
+        );
+
+        self::assertSame("'login', ***, 'token=***'", $variadicResult);
+
+        $closureResult = $method->invoke(
+            $client,
+            ['class' => self::class, 'function' => '{closure:/path/file.php:123}'],
+            ['alice', 'token=tok_sec'],
+            $sanitizer
+        );
+
+        self::assertSame("'alice', 'token=***'", $closureResult);
+
+        if (version_compare(PHP_VERSION, '8.0.0', '>=') && !$this->isExceptionArgsIgnored()) {
+            $provider = new class() implements Provider {
+                /** @var Event|null */
+                public $event;
+
+                public function captureEvent(Event $event): void
+                {
+                    $this->event = $event;
+                }
+            };
+
+            $duck = Duck::wake([new ProviderSetup($provider)]);
+            /** @var Exception $exception */
+            $exception = \call_user_func_array(
+                [$this, 'throwWithVariadicArgs'],
+                ['login', 'password' => 'variadic-secret', 'note' => 'safe']
+            );
+            $duck->quack($exception);
+
+            self::assertInstanceOf(ErrorEvent::class, $provider->event);
+            /** @var ErrorEvent $errorEvent */
+            $errorEvent = $provider->event;
+            $traceString = $errorEvent->getStacktraceAsString();
+
+            self::assertStringNotContainsString('variadic-secret', $traceString);
+            self::assertStringContainsString("'login'", $traceString);
+            self::assertStringContainsString("'safe'", $traceString);
+            self::assertStringContainsString('***', $traceString);
+        }
     }
 
     public function testSensitiveFieldsSanitizeCaptureErrorLogsAndTransactions(): void
@@ -373,14 +472,22 @@ final class DuckBugTest extends TestCase
         };
 
         $duck = Duck::wake([new ProviderSetup($provider)], ['pin']);
+        $duck->setTransaction('GET /reset?token=scope-token');
         $duck->captureError(E_USER_WARNING, 'Invalid pin=9876', __FILE__, __LINE__, ['pin' => '9876', 'user' => 'bob']);
-        $duck->error('Login failed with password=secret-pw', ['password' => 'secret-pw', 'pin' => '9876', 'attempt' => 2]);
+        $duck->error('Login failed with password=secret-pw', [
+            'password' => 'secret-pw',
+            'pin' => '9876',
+            'attempt' => 2,
+            'dTags' => ['pin:9876', 'module:auth'],
+        ]);
 
-        $transaction = $duck->startTransaction('POST /auth', 'http.server');
+        $transaction = $duck->startTransaction('POST /auth?token=tx-token', 'http.server');
         $transaction->setContext(['password' => 'tx-secret', 'route' => '/auth']);
-        $span = $transaction->startChild('db.query', 'Select user');
+        $span = $transaction->startChild('db.query', "SELECT * FROM users WHERE password = 'db-secret' AND pin = '9876'");
         $span->setData(['pin' => '9876', 'table' => 'users']);
         $span->finish('ok');
+        $httpSpan = $transaction->startChild('http.client', 'GET https://api.test/users?token=span-tok&page=1');
+        $httpSpan->finish('ok');
         $transaction->finish('ok');
         $duck->captureTransaction($transaction);
 
@@ -388,6 +495,7 @@ final class DuckBugTest extends TestCase
 
         $errorPayload = $provider->events[0]->getPayload();
         self::assertSame('Invalid pin=***', $errorPayload['message']);
+        self::assertSame('GET /reset?token=***', $errorPayload['transaction']);
         self::assertSame('***', $errorPayload['context']['pin']);
         self::assertSame('bob', $errorPayload['context']['user']);
 
@@ -395,15 +503,38 @@ final class DuckBugTest extends TestCase
         self::assertInstanceOf(LogEvent::class, $logEvent);
         /** @var LogEvent $logEvent */
         self::assertSame('Login failed with password=***', $logEvent->getMessage());
+        self::assertSame('GET /reset?token=***', $logEvent->getPayload()['transaction']);
         self::assertSame('***', $logEvent->getContext()['password']);
         self::assertSame('***', $logEvent->getContext()['pin']);
         self::assertSame(2, $logEvent->getContext()['attempt']);
+        self::assertContains('pin:***', $logEvent->getContext()['dTags']);
+        self::assertNotContains('pin:9876', $logEvent->getContext()['dTags']);
+        self::assertContains('pin:***', $logEvent->getPayload()['context']['dTags']);
+        self::assertNotContains('pin:9876', $logEvent->getPayload()['context']['dTags']);
 
         $txPayload = $provider->events[2]->getPayload();
+        self::assertSame('POST /auth?token=***', $txPayload['transaction']);
         self::assertSame('***', $txPayload['context']['password']);
         self::assertSame('/auth', $txPayload['context']['route']);
+        self::assertSame("SELECT * FROM users WHERE password = '***' AND pin = '***'", $txPayload['spans'][0]['description']);
         self::assertSame('***', $txPayload['spans'][0]['data']['pin']);
         self::assertSame('users', $txPayload['spans'][0]['data']['table']);
+        self::assertSame('GET https://api.test/users?token=***&page=1', $txPayload['spans'][1]['description']);
+    }
+
+    private function isExceptionArgsIgnored(): bool
+    {
+        $value = ini_get('zend.exception_ignore_args');
+
+        return $value !== false && filter_var($value, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
+     * @param mixed ...$rest
+     */
+    private function throwWithVariadicArgs(string $action, ...$rest): Exception
+    {
+        return new Exception('Variadic failure for ' . $action . ' (' . \count($rest) . ')');
     }
 
     private function throwWithSensitiveArgs(
