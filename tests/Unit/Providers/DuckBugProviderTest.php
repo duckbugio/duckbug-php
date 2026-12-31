@@ -323,6 +323,88 @@ final class DuckBugProviderTest extends TestCase
     }
 
     /**
+     * @throws ReflectionException
+     */
+    public function testOmitsObjectFieldsThatBecomeEmptyAfterNullStripping(): void
+    {
+        $sent = $this->captureSentLogPayload([
+            'time' => 1704067200000,
+            'level' => 'INFO',
+            'message' => 'body with only null fields',
+            'bodyParams' => ['a' => null],
+            'extra' => ['nested' => ['b' => null]],
+            'user' => ['id' => null],
+            'context' => [],
+        ]);
+
+        self::assertArrayNotHasKey('bodyParams', $sent);
+        self::assertArrayNotHasKey('extra', $sent);
+        self::assertArrayNotHasKey('user', $sent);
+        self::assertArrayNotHasKey('context', $sent);
+
+        $encoded = json_encode($sent);
+        self::assertIsString($encoded);
+        self::assertStringNotContainsString('"bodyParams":[]', $encoded);
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testOmitsListShapedObjectFieldsAndPreservesValidObjectMaps(): void
+    {
+        $sent = $this->captureSentLogPayload([
+            'time' => 1704067200000,
+            'level' => 'INFO',
+            'message' => 'list body payload',
+            'bodyParams' => [1, 2],
+            'context' => ['keep' => 'yes', 'drop' => null, 'emptyList' => []],
+        ]);
+
+        self::assertArrayNotHasKey('bodyParams', $sent);
+        self::assertSame(['keep' => 'yes', 'emptyList' => []], $sent['context']);
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testCapsBatchSizeAtServerLimitOf1000(): void
+    {
+        /** @var HttpClientInterface|MockObject $client */
+        $client = $this->createMock(HttpClientInterface::class);
+
+        $batchSizes = [];
+        $client->expects(self::exactly(2))
+            ->method('sendBatch')
+            ->willReturnCallback(static function (string $dsn, string $type, array $items) use (&$batchSizes) {
+                $batchSizes[] = \count($items);
+                return new TransportResult(202);
+            });
+
+        $singleCount = 0;
+        $client->expects(self::once())
+            ->method('send')
+            ->willReturnCallback(static function () use (&$singleCount) {
+                ++$singleCount;
+                return new TransportResult(202);
+            });
+
+        $provider = $this->createProviderWithClient($client, 2500);
+
+        for ($i = 0; $i < 2001; ++$i) {
+            $provider->captureEvent(Event::log([
+                'time' => 1704067200000 + $i,
+                'level' => 'INFO',
+                'message' => 'event ' . $i,
+            ]));
+        }
+
+        $provider->flush();
+
+        self::assertSame([1000, 1000], $batchSizes);
+        self::assertSame(1, $singleCount);
+    }
+
+    /**
      * @param array<string, mixed> $payload
      * @throws ReflectionException
      * @return array<string, mixed>

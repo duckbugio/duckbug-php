@@ -133,7 +133,7 @@ final class Pond
     public function getQueryParams(): ?array
     {
         $queryParams = $this->getRequest()->getQueryParams();
-        if (empty($queryParams)) {
+        if (empty($queryParams) || self::isList($queryParams)) {
             return null;
         }
         /** @var array<string, mixed> $queryParams */
@@ -146,7 +146,7 @@ final class Pond
     public function getBodyParams(): ?array
     {
         $body = (string)$this->getRequest()->getBody();
-        if ($body === '' && !empty($_POST)) {
+        if ($body === '' && !empty($_POST) && !self::isList($_POST)) {
             /** @var array<string, mixed> $_POST */
             return $this->maskSensitiveData($_POST);
         }
@@ -155,7 +155,7 @@ final class Pond
         if (strpos($contentType, 'application/json') !== false) {
             /** @var mixed $decoded */
             $decoded = json_decode($body, true);
-            if (!\is_array($decoded) || empty($decoded)) {
+            if (!\is_array($decoded) || empty($decoded) || self::isList($decoded)) {
                 return null;
             }
             /** @var array<string, mixed> $decoded */
@@ -165,14 +165,14 @@ final class Pond
         if (strpos($contentType, 'application/x-www-form-urlencoded') !== false) {
             $parsed = [];
             parse_str($body, $parsed);
-            if (empty($parsed)) {
+            if (empty($parsed) || self::isList($parsed)) {
                 return null;
             }
             /** @var array<string, mixed> $parsed */
             return $this->maskSensitiveData($parsed);
         }
 
-        if (strpos($contentType, 'multipart/form-data') !== false && !empty($_POST)) {
+        if (strpos($contentType, 'multipart/form-data') !== false && !empty($_POST) && !self::isList($_POST)) {
             /** @var array<string, mixed> $_POST */
             return $this->maskSensitiveData($_POST);
         }
@@ -232,5 +232,21 @@ final class Pond
         $sanitized = $this->sanitizer->sanitizeMap($data);
 
         return $sanitized ?: [];
+    }
+
+    /**
+     * @param array<array-key, mixed> $data
+     */
+    private static function isList(array $data): bool
+    {
+        $expectedKey = 0;
+        foreach (array_keys($data) as $key) {
+            if ($key !== $expectedKey) {
+                return false;
+            }
+            ++$expectedKey;
+        }
+
+        return true;
     }
 }

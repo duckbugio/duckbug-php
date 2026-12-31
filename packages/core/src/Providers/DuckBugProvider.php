@@ -10,9 +10,29 @@ use DuckBug\Core\FlushableProvider;
 use DuckBug\Core\Provider;
 use DuckBug\HttpClient\HttpClient;
 use DuckBug\HttpClient\HttpClientInterface;
+use stdClass;
 
 final class DuckBugProvider implements Provider, FlushableProvider
 {
+    private const MAX_BATCH_SIZE = 1000;
+
+    private const OBJECT_FIELDS = [
+        'sdk',
+        'runtime',
+        'extra',
+        'user',
+        'headers',
+        'queryParams',
+        'bodyParams',
+        'cookies',
+        'session',
+        'files',
+        'env',
+        'context',
+        'exception',
+        'measurements',
+    ];
+
     /** @var string */
     private $dsn;
     /** @var bool */
@@ -57,7 +77,7 @@ final class DuckBugProvider implements Provider, FlushableProvider
         $this->enableEnvLogging = $enableEnvLogging;
         $this->enableRequestContextLogging = $enableRequestContextLogging;
         $this->client = $client;
-        $this->batchSize = $batchSize > 1 ? $batchSize : 1;
+        $this->batchSize = min(max($batchSize, 1), self::MAX_BATCH_SIZE);
         register_shutdown_function([$this, 'flush']);
     }
 
@@ -212,7 +232,7 @@ final class DuckBugProvider implements Provider, FlushableProvider
             unset($payload['env']);
         }
 
-        $payload = $this->stripNullValues($payload);
+        $payload = $this->normalizePayload($payload);
         if ($this->beforeSend !== null) {
             $beforeSend = $this->beforeSend;
             $processed = $beforeSend($payload);
@@ -220,7 +240,7 @@ final class DuckBugProvider implements Provider, FlushableProvider
                 return null;
             }
 
-            $payload = $this->stripNullValues($processed);
+            $payload = $this->normalizePayload($processed);
         }
 
         return $this->ensureEventId($payload);
@@ -274,14 +294,45 @@ final class DuckBugProvider implements Provider, FlushableProvider
         $items = $this->buffers[$type];
         $this->buffers[$type] = [];
 
-        if (\count($items) === 1) {
-            $result = $this->client->send($this->dsn, $type, $items[0]);
-            $this->handleTransportResult($type, $items, $result);
-            return;
+        foreach (array_chunk($items, self::MAX_BATCH_SIZE) as $chunk) {
+            if (\count($chunk) === 1) {
+                $result = $this->client->send($this->dsn, $type, $chunk[0]);
+                $this->handleTransportResult($type, $chunk, $result);
+                continue;
+            }
+
+            $result = $this->client->sendBatch($this->dsn, $type, $chunk);
+            $this->handleTransportResult($type, $chunk, $result);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     * @return array<string, mixed>
+     */
+    private function normalizePayload(array $payload): array
+    {
+        $payload = $this->stripNullValues($payload);
+
+        foreach (self::OBJECT_FIELDS as $field) {
+            if (!\array_key_exists($field, $payload)) {
+                continue;
+            }
+
+            /** @var mixed $value */
+            $value = $payload[$field];
+            if (\is_array($value) && !self::isList($value)) {
+                continue;
+            }
+
+            if ($value instanceof stdClass) {
+                continue;
+            }
+
+            unset($payload[$field]);
         }
 
-        $result = $this->client->sendBatch($this->dsn, $type, $items);
-        $this->handleTransportResult($type, $items, $result);
+        return $payload;
     }
 
     /**
@@ -290,20 +341,39 @@ final class DuckBugProvider implements Provider, FlushableProvider
      */
     private function stripNullValues(array $payload): array
     {
+        /** @var array<string, mixed> $cleaned */
+        $cleaned = $this->stripNullValuesRecursive($payload);
+
+        return $cleaned;
+    }
+
+    /**
+     * @param array<array-key, mixed> $data
+     * @return array<array-key, mixed>
+     */
+    private function stripNullValuesRecursive(array $data): array
+    {
+        $isList = self::isList($data);
+
         /** @var mixed $value */
-        foreach ($payload as $key => $value) {
+        foreach ($data as $key => $value) {
             if ($value === null) {
-                unset($payload[$key]);
+                unset($data[$key]);
                 continue;
             }
 
             if (\is_array($value)) {
-                /** @var array<string, mixed> $value */
-                $payload[$key] = $this->stripNullValues($value);
+                $cleaned = $this->stripNullValuesRecursive($value);
+                if ($cleaned === [] && !self::isList($value)) {
+                    unset($data[$key]);
+                    continue;
+                }
+
+                $data[$key] = $cleaned;
             }
         }
 
-        return $payload;
+        return $isList ? array_values($data) : $data;
     }
 
     /**
@@ -330,5 +400,21 @@ final class DuckBugProvider implements Provider, FlushableProvider
         }
 
         error_log($message);
+    }
+
+    /**
+     * @param array<array-key, mixed> $data
+     */
+    private static function isList(array $data): bool
+    {
+        $expectedKey = 0;
+        foreach (array_keys($data) as $key) {
+            if ($key !== $expectedKey) {
+                return false;
+            }
+            ++$expectedKey;
+        }
+
+        return true;
     }
 }
