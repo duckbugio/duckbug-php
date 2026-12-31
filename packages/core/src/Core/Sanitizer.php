@@ -10,6 +10,7 @@ use Throwable;
 final class Sanitizer
 {
     private const MAX_DEPTH = 32;
+    private const MAX_URL_DEPTH = 2;
     private const QUOTED_VALUE_PATTERN = '"[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"|\'[^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+\'|\\\\"[^"\\\\\r\n]*+(?:(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\\\\\|\\\\[^"\\\\\r\n])[^"\\\\\r\n]*+)*+\\\\"';
     private const COOKIE_VALUE_PATTERN = '(?:"[^"\\\\\r\n;]*+(?:\\\\[^\r\n][^"\\\\\r\n;]*+)*+"|\\\\"[^"\\\\\r\n;]*+\\\\"|[^\s;,\r\n\'")}\]]*+)';
     private const AUTH_PARAM_VALUE_PATTERN = '(?:"[^"\\\\\r\n]*+(?:\\\\[^\r\n][^"\\\\\r\n]*+)*+"|\\\\"(?:[^"\\\\\r\n]++|\\\\(?!"))*+\\\\"|[^\s,;\r\n\'")}\]]++)';
@@ -164,39 +165,7 @@ final class Sanitizer
 
     public function sanitizeUrl(string $url): string
     {
-        if ($url === '') {
-            return $url;
-        }
-
-        if ($this->maskUrlPassword && strpos($url, '://') !== false && strpos($url, '@') !== false) {
-            $url = $this->replacePattern(
-                self::URL_PASSWORD_PATTERN,
-                function (array $matches): string {
-                    return $matches[1] . $this->mask . $matches[3];
-                },
-                $url
-            );
-            if ($url === $this->mask) {
-                return $url;
-            }
-        }
-
-        $fragmentPos = strpos($url, '#');
-        $withoutFragment = $fragmentPos !== false ? substr($url, 0, $fragmentPos) : $url;
-        $fragment = $fragmentPos !== false ? substr($url, $fragmentPos) : '';
-
-        $queryPos = strpos($withoutFragment, '?');
-        if ($queryPos !== false && $queryPos + 1 < \strlen($withoutFragment)) {
-            $prefix = substr($withoutFragment, 0, $queryPos + 1);
-            $query = substr($withoutFragment, $queryPos + 1);
-            $withoutFragment = $prefix . $this->sanitizeQueryString($query);
-        }
-
-        if (\strlen($fragment) > 1) {
-            $fragment = $this->sanitizeUrlFragment($fragment);
-        }
-
-        return $withoutFragment . $fragment;
+        return $this->sanitizeUrlWithDepth($url, 0);
     }
 
     public function sanitizeString(string $value): string
@@ -290,6 +259,43 @@ final class Sanitizer
         }
 
         return $value;
+    }
+
+    private function sanitizeUrlWithDepth(string $url, int $urlDepth): string
+    {
+        if ($url === '') {
+            return $url;
+        }
+
+        if ($this->maskUrlPassword && strpos($url, '://') !== false && strpos($url, '@') !== false) {
+            $url = $this->replacePattern(
+                self::URL_PASSWORD_PATTERN,
+                function (array $matches): string {
+                    return $matches[1] . $this->mask . $matches[3];
+                },
+                $url
+            );
+            if ($url === $this->mask) {
+                return $url;
+            }
+        }
+
+        $fragmentPos = strpos($url, '#');
+        $withoutFragment = $fragmentPos !== false ? substr($url, 0, $fragmentPos) : $url;
+        $fragment = $fragmentPos !== false ? substr($url, $fragmentPos) : '';
+
+        $queryPos = strpos($withoutFragment, '?');
+        if ($queryPos !== false && $queryPos + 1 < \strlen($withoutFragment)) {
+            $prefix = substr($withoutFragment, 0, $queryPos + 1);
+            $query = substr($withoutFragment, $queryPos + 1);
+            $withoutFragment = $prefix . $this->sanitizeQueryString($query, $urlDepth);
+        }
+
+        if (\strlen($fragment) > 1) {
+            $fragment = $this->sanitizeUrlFragment($fragment, $urlDepth);
+        }
+
+        return $withoutFragment . $fragment;
     }
 
     /**
@@ -445,7 +451,7 @@ final class Sanitizer
         return \in_array($key, $this->sensitiveFields, true);
     }
 
-    private function sanitizeQueryString(string $query): string
+    private function sanitizeQueryString(string $query, int $urlDepth): string
     {
         $pairs = explode('&', $query);
         foreach ($pairs as $index => $pair) {
@@ -455,7 +461,7 @@ final class Sanitizer
 
             $eqPos = strpos($pair, '=');
             if ($eqPos === false) {
-                $pairs[$index] = $this->sanitizeQueryPart($pair);
+                $pairs[$index] = $this->sanitizeQueryPart($pair, $urlDepth);
                 continue;
             }
 
@@ -465,100 +471,319 @@ final class Sanitizer
                 continue;
             }
 
-            $pairs[$index] = $this->sanitizeQueryPair($pair, $rawKey, $eqPos);
+            $pairs[$index] = $this->sanitizeQueryPair($pair, $rawKey, $urlDepth);
         }
 
         return implode('&', $pairs);
     }
 
-    private function sanitizeQueryPart(string $part): string
+    private function sanitizeQueryPart(string $part, int $urlDepth): string
     {
         $sanitized = $this->sanitizeString($part);
-        if ($sanitized === $this->mask || strpos($part, '%') === false) {
+        if ($sanitized === $this->mask) {
             return $sanitized;
         }
 
-        $decoded = urldecode($part);
-        $sanitizedDecoded = $this->sanitizeString($decoded);
-        if ($sanitizedDecoded === $this->mask && $sanitizedDecoded !== $decoded) {
+        return $this->sanitizeDecodedQueryPart($sanitized, $urlDepth);
+    }
+
+    private function sanitizeDecodedQueryPart(string $sanitized, int $urlDepth): string
+    {
+        $placeholder = $this->createMaskPlaceholder($sanitized);
+        $protected = $this->protectMask($sanitized, $placeholder);
+        if (strpos($protected, '%') === false) {
+            return $sanitized;
+        }
+
+        $decodedProtected = urldecode($protected);
+        $baseline = $this->restoreMask($decodedProtected, $placeholder);
+        $sanitizedDecoded = $this->sanitizeDecodedSegment($decodedProtected, $placeholder, $urlDepth, true);
+        if ($sanitizedDecoded === $this->mask && $baseline !== $this->mask) {
             return $this->mask;
         }
 
-        if ($sanitizedDecoded !== urldecode($sanitized)) {
+        if ($sanitizedDecoded !== $baseline) {
             return rawurlencode($sanitizedDecoded);
         }
 
         return $sanitized;
     }
 
-    private function sanitizeQueryPair(string $pair, string $rawKey, int $eqPos): string
+    private function sanitizeQueryPair(string $pair, string $rawKey, int $urlDepth): string
     {
         $sanitizedPair = $this->sanitizeString($pair);
-        if ($sanitizedPair === $this->mask || strpos($pair, '%') === false) {
+        if ($sanitizedPair === $this->mask) {
             return $sanitizedPair;
         }
 
-        $rawValue = $eqPos + 1 < \strlen($pair) ? substr($pair, $eqPos + 1) : '';
-        $hasEncodedValue = strpos($rawValue, '%') !== false;
-        $decodedValue = $hasEncodedValue ? urldecode($rawValue) : $rawValue;
+        $placeholder = $this->createMaskPlaceholder($sanitizedPair);
+        $protectedPair = $this->protectMask($sanitizedPair, $placeholder);
+        if (strpos($protectedPair, '%') === false) {
+            return $sanitizedPair;
+        }
+
+        $protectedEqPos = strpos($protectedPair, '=');
+        if ($protectedEqPos === false) {
+            return $this->sanitizeDecodedQueryPart($sanitizedPair, $urlDepth);
+        }
+
+        $protectedKey = substr($protectedPair, 0, $protectedEqPos);
+        $protectedValue = $protectedEqPos + 1 < \strlen($protectedPair)
+            ? substr($protectedPair, $protectedEqPos + 1)
+            : '';
+        $hasEncodedValue = strpos($protectedValue, '%') !== false;
+        $decodedValueAfterPass = $this->restoreMask($protectedValue, $placeholder);
 
         $result = $sanitizedPair;
         if ($hasEncodedValue) {
-            $decodedPair = $rawKey . '=' . $decodedValue;
-            $sanitizedDecodedPair = $this->sanitizeString($decodedPair);
-            if ($sanitizedDecodedPair === $this->mask && $sanitizedDecodedPair !== $decodedPair) {
+            $decodedProtectedValue = urldecode($protectedValue);
+            $baseline = $this->restoreMask($protectedKey . '=' . $decodedProtectedValue, $placeholder);
+            $sanitizedDecodedPair = $this->sanitizeDecodedPair(
+                $protectedKey,
+                $decodedProtectedValue,
+                $placeholder,
+                $urlDepth
+            );
+            if ($sanitizedDecodedPair === $this->mask && $baseline !== $this->mask) {
                 return $this->mask;
             }
 
-            if ($sanitizedDecodedPair !== $this->decodeQueryPairValue($sanitizedPair)) {
+            if ($sanitizedDecodedPair !== $baseline) {
                 $result = $this->encodeQueryPairValue($sanitizedDecodedPair);
+                $decodedEqPos = strpos($sanitizedDecodedPair, '=');
+                $decodedValueAfterPass = $decodedEqPos !== false && $decodedEqPos + 1 < \strlen($sanitizedDecodedPair)
+                    ? substr($sanitizedDecodedPair, $decodedEqPos + 1)
+                    : '';
+            } else {
+                $decodedValueAfterPass = $this->restoreMask($decodedProtectedValue, $placeholder);
             }
         }
 
-        if (strpos($rawKey, '%') !== false) {
-            $fullyDecodedPair = urldecode($rawKey) . '=' . $decodedValue;
-            $sanitizedFullyDecoded = $this->sanitizeString($fullyDecodedPair);
-            if ($sanitizedFullyDecoded === $this->mask && $sanitizedFullyDecoded !== $fullyDecodedPair) {
-                return $this->mask;
-            }
-
-            if ($sanitizedFullyDecoded !== $this->decodeQueryPair($result, $hasEncodedValue)) {
-                return $this->encodeQueryPair($sanitizedFullyDecoded, $rawKey);
+        if (strpos($protectedKey, '%') !== false) {
+            $decodedKeyResult = $this->sanitizeEncodedKeyQueryPair(
+                $result,
+                $rawKey,
+                $decodedValueAfterPass,
+                $hasEncodedValue,
+                $urlDepth
+            );
+            if ($decodedKeyResult !== null) {
+                return $decodedKeyResult;
             }
         }
 
         return $result;
     }
 
-    private function decodeQueryPairValue(string $pair): string
-    {
-        $eqPos = strpos($pair, '=');
+    private function sanitizeEncodedKeyQueryPair(
+        string $currentResult,
+        string $originalRawKey,
+        string $decodedValueAfterPass,
+        bool $hasEncodedValue,
+        int $urlDepth
+    ): ?string {
+        $keyOnlyPlaceholder = $this->createMaskPlaceholder($currentResult);
+        $protectedResult = $this->protectMask($currentResult, $keyOnlyPlaceholder);
+        $eqPos = strpos($protectedResult, '=');
         if ($eqPos === false) {
-            return urldecode($pair);
+            return null;
         }
 
-        if ($eqPos + 1 >= \strlen($pair)) {
-            return $pair;
+        $protectedKey = substr($protectedResult, 0, $eqPos);
+        if (strpos($protectedKey, '%') === false) {
+            return null;
         }
 
-        return substr($pair, 0, $eqPos + 1) . urldecode(substr($pair, $eqPos + 1));
+        $protectedValue = $eqPos + 1 < \strlen($protectedResult)
+            ? substr($protectedResult, $eqPos + 1)
+            : '';
+        $decodedProtectedKey = urldecode($protectedKey);
+
+        $keyOnlyBaseline = $this->restoreMask($decodedProtectedKey . '=' . $protectedValue, $keyOnlyPlaceholder);
+        $sanitizedKeyOnly = $this->sanitizeDecodedPair(
+            $decodedProtectedKey,
+            $protectedValue,
+            $keyOnlyPlaceholder,
+            $urlDepth
+        );
+        if ($sanitizedKeyOnly === $this->mask && $keyOnlyBaseline !== $this->mask) {
+            return $this->mask;
+        }
+
+        if ($sanitizedKeyOnly !== $keyOnlyBaseline) {
+            $step1Placeholder = $this->createMaskPlaceholder($sanitizedKeyOnly);
+            $protectedStep1 = $this->protectMask($sanitizedKeyOnly, $step1Placeholder);
+            $step1EqPos = strpos($protectedStep1, '=');
+            $step1Value = $step1EqPos !== false && $step1EqPos + 1 < \strlen($protectedStep1)
+                ? substr($protectedStep1, $step1EqPos + 1)
+                : '';
+
+            if (!$hasEncodedValue || strpos($step1Value, '%') === false) {
+                return $this->encodeQueryPair($sanitizedKeyOnly, $originalRawKey);
+            }
+
+            $step1Key = $step1EqPos !== false ? substr($protectedStep1, 0, $step1EqPos) : $protectedStep1;
+            $decodedStep1Value = urldecode($step1Value);
+            $step2Baseline = $this->restoreMask($step1Key . '=' . $decodedStep1Value, $step1Placeholder);
+            $sanitizedStep2 = $this->sanitizeDecodedPair(
+                $step1Key,
+                $decodedStep1Value,
+                $step1Placeholder,
+                $urlDepth
+            );
+            if ($sanitizedStep2 === $this->mask && $step2Baseline !== $this->mask) {
+                return $this->mask;
+            }
+
+            return $this->encodeQueryPair(
+                $sanitizedStep2 !== $step2Baseline ? $sanitizedStep2 : $sanitizedKeyOnly,
+                $originalRawKey
+            );
+        }
+
+        if (!$hasEncodedValue) {
+            return null;
+        }
+
+        $decodedKey = $this->restoreMask($decodedProtectedKey, $keyOnlyPlaceholder);
+        $fullyDecodedBaseline = $decodedKey . '=' . $decodedValueAfterPass;
+        $fullPlaceholder = $this->createMaskPlaceholder($fullyDecodedBaseline);
+        $protectedFullKey = $this->protectMask($decodedKey, $fullPlaceholder);
+        $protectedFullValue = $this->protectMask($decodedValueAfterPass, $fullPlaceholder);
+
+        $sanitizedFullyDecoded = $this->sanitizeDecodedPair(
+            $protectedFullKey,
+            $protectedFullValue,
+            $fullPlaceholder,
+            $urlDepth
+        );
+        if ($sanitizedFullyDecoded === $this->mask && $fullyDecodedBaseline !== $this->mask) {
+            return $this->mask;
+        }
+
+        if ($sanitizedFullyDecoded !== $fullyDecodedBaseline) {
+            return $this->encodeQueryPair($sanitizedFullyDecoded, $originalRawKey);
+        }
+
+        return null;
     }
 
-    private function decodeQueryPair(string $pair, bool $decodeValue): string
+    private function sanitizeDecodedSegment(
+        string $decodedProtected,
+        ?string $placeholder,
+        int $urlDepth,
+        bool $allowUrl
+    ): string {
+        $subject = $decodedProtected;
+        $activePlaceholder = $placeholder;
+
+        if ($allowUrl && $urlDepth < self::MAX_URL_DEPTH && $this->looksLikeUrl($subject)) {
+            $urlSanitized = $this->sanitizeUrlWithDepth($subject, $urlDepth + 1);
+            if ($urlSanitized === $this->mask && $this->restoreMask($decodedProtected, $placeholder) !== $this->mask) {
+                return $this->mask;
+            }
+
+            if ($activePlaceholder === null) {
+                $activePlaceholder = $this->createMaskPlaceholder($urlSanitized);
+            }
+
+            $subject = $this->protectMask($urlSanitized, $activePlaceholder);
+        }
+
+        $sanitized = $this->sanitizeString($subject);
+        if ($sanitized === $this->mask && $this->restoreMask($decodedProtected, $placeholder) !== $this->mask) {
+            return $this->mask;
+        }
+
+        return $this->restoreMask($sanitized, $activePlaceholder);
+    }
+
+    private function sanitizeDecodedPair(
+        string $protectedKey,
+        string $decodedProtectedValue,
+        ?string $placeholder,
+        int $urlDepth
+    ): string {
+        $valueSubject = $decodedProtectedValue;
+        $activePlaceholder = $placeholder;
+
+        if ($urlDepth < self::MAX_URL_DEPTH && $this->looksLikeUrl($valueSubject)) {
+            $urlSanitized = $this->sanitizeUrlWithDepth($valueSubject, $urlDepth + 1);
+            if (
+                $urlSanitized === $this->mask
+                && $this->restoreMask($decodedProtectedValue, $placeholder) !== $this->mask
+            ) {
+                return $this->mask;
+            }
+
+            if ($activePlaceholder === null) {
+                $activePlaceholder = $this->createMaskPlaceholder($protectedKey . '=' . $urlSanitized);
+            }
+
+            $valueSubject = $this->protectMask($urlSanitized, $activePlaceholder);
+        }
+
+        $pairSubject = $protectedKey . '=' . $valueSubject;
+        $sanitizedPair = $this->sanitizeString($pairSubject);
+        if (
+            $sanitizedPair === $this->mask
+            && $this->restoreMask($protectedKey . '=' . $decodedProtectedValue, $placeholder) !== $this->mask
+        ) {
+            return $this->mask;
+        }
+
+        return $this->restoreMask($sanitizedPair, $activePlaceholder);
+    }
+
+    private function looksLikeUrl(string $value): bool
     {
-        $eqPos = strpos($pair, '=');
-        if ($eqPos === false) {
-            return urldecode($pair);
+        if ($value === '') {
+            return false;
         }
 
-        $decodedKey = urldecode(substr($pair, 0, $eqPos));
-        if ($eqPos + 1 >= \strlen($pair)) {
-            return $decodedKey . '=';
+        if ($value[0] === '/' && (strpos($value, '?') !== false || strpos($value, '#') !== false)) {
+            return true;
         }
 
-        $rawValue = substr($pair, $eqPos + 1);
+        return strpos($value, '://') !== false
+            && preg_match('/^[a-z][a-z0-9+.-]*:\/\//i', $value) === 1;
+    }
 
-        return $decodedKey . '=' . ($decodeValue ? urldecode($rawValue) : $rawValue);
+    private function createMaskPlaceholder(string $subject): ?string
+    {
+        if ($this->mask === '' || strpos($subject, $this->mask) === false) {
+            return null;
+        }
+
+        $index = 0;
+        do {
+            $placeholder = 'duckbugmask' . $index . 'x';
+            ++$index;
+        } while (
+            strpos($subject, $placeholder) !== false
+            || stripos($this->mask, $placeholder) !== false
+            || $this->isSensitiveField($placeholder)
+        );
+
+        return $placeholder;
+    }
+
+    private function protectMask(string $value, ?string $placeholder): string
+    {
+        if ($placeholder === null) {
+            return $value;
+        }
+
+        return str_replace($this->mask, $placeholder, $value);
+    }
+
+    private function restoreMask(string $value, ?string $placeholder): string
+    {
+        if ($placeholder === null) {
+            return $value;
+        }
+
+        return str_replace($placeholder, $this->mask, $value);
     }
 
     private function encodeQueryPairValue(string $pair): string
@@ -588,7 +813,7 @@ final class Sanitizer
         return $encodedKey . '=' . rawurlencode($value);
     }
 
-    private function sanitizeUrlFragment(string $fragment): string
+    private function sanitizeUrlFragment(string $fragment, int $urlDepth): string
     {
         if (\strlen($fragment) <= 1) {
             return $fragment;
@@ -602,17 +827,17 @@ final class Sanitizer
                 $prefix = substr($body, 0, $queryPos + 1);
                 $query = substr($body, $queryPos + 1);
 
-                return '#' . $this->sanitizeQueryPart($prefix) . $this->sanitizeQueryString($query);
+                return '#' . $this->sanitizeQueryPart($prefix, $urlDepth) . $this->sanitizeQueryString($query, $urlDepth);
             }
 
-            return '#' . $this->sanitizeQueryPart($body);
+            return '#' . $this->sanitizeQueryPart($body, $urlDepth);
         }
 
         if ($eqPos !== false) {
-            return '#' . $this->sanitizeQueryString($body);
+            return '#' . $this->sanitizeQueryString($body, $urlDepth);
         }
 
-        return '#' . $this->sanitizeQueryPart($body);
+        return '#' . $this->sanitizeQueryPart($body, $urlDepth);
     }
 
     private function isSensitiveQueryKey(string $rawKey): bool
