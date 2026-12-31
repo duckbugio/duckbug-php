@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DuckBug\HttpClient;
 
+use JsonSerializable;
+
 final class HttpClient implements HttpClientInterface
 {
     private const STATUS_REQUEST_TIMEOUT = 408;
@@ -181,7 +183,7 @@ final class HttpClient implements HttpClientInterface
 
     /**
      * @param array<array-key, mixed> $payload
-     * @return string|false
+     * @return false|string
      */
     private static function encodePayload(array $payload)
     {
@@ -208,12 +210,14 @@ final class HttpClient implements HttpClientInterface
         }
 
         $previous = mb_substitute_character();
+        /** @psalm-suppress UnusedFunctionCall */
         mb_substitute_character(0xFFFD);
 
         try {
             return self::sanitizeUtf8Array($payload, true);
         } finally {
             if (\is_int($previous) || \is_string($previous)) {
+                /** @psalm-suppress UnusedFunctionCall */
                 mb_substitute_character($previous);
             }
         }
@@ -221,9 +225,10 @@ final class HttpClient implements HttpClientInterface
 
     /**
      * @param array<array-key, mixed> $data
+     * @param array<string, bool> $visiting
      * @return array<array-key, mixed>
      */
-    private static function sanitizeUtf8Array(array $data, bool $useMbstring): array
+    private static function sanitizeUtf8Array(array $data, bool $useMbstring, array $visiting = []): array
     {
         $result = [];
 
@@ -231,20 +236,54 @@ final class HttpClient implements HttpClientInterface
         foreach ($data as $key => $value) {
             $sanitizedKey = \is_string($key) ? self::sanitizeUtf8String($key, $useMbstring) : $key;
 
-            if (\is_string($value)) {
-                $result[$sanitizedKey] = self::sanitizeUtf8String($value, $useMbstring);
-                continue;
-            }
-
-            if (\is_array($value)) {
-                $result[$sanitizedKey] = self::sanitizeUtf8Array($value, $useMbstring);
-                continue;
-            }
-
-            $result[$sanitizedKey] = $value;
+            /** @psalm-suppress MixedAssignment */
+            $result[$sanitizedKey] = self::sanitizeUtf8Value($value, $useMbstring, $visiting);
         }
 
         return $result;
+    }
+
+    /**
+     * @param mixed $value
+     * @param array<string, bool> $visiting
+     * @return mixed
+     */
+    private static function sanitizeUtf8Value($value, bool $useMbstring, array $visiting)
+    {
+        if (\is_string($value)) {
+            return self::sanitizeUtf8String($value, $useMbstring);
+        }
+
+        if (\is_array($value)) {
+            return self::sanitizeUtf8Array($value, $useMbstring, $visiting);
+        }
+
+        if (\is_object($value)) {
+            return self::sanitizeUtf8Object($value, $useMbstring, $visiting);
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param object $value
+     * @param array<string, bool> $visiting
+     * @return mixed
+     */
+    private static function sanitizeUtf8Object($value, bool $useMbstring, array $visiting)
+    {
+        $hash = spl_object_hash($value);
+        if (isset($visiting[$hash])) {
+            return $value;
+        }
+
+        $visiting[$hash] = true;
+
+        if ($value instanceof JsonSerializable) {
+            return self::sanitizeUtf8Value($value->jsonSerialize(), $useMbstring, $visiting);
+        }
+
+        return (object)self::sanitizeUtf8Array(get_object_vars($value), $useMbstring, $visiting);
     }
 
     private static function sanitizeUtf8String(string $value, bool $useMbstring): string

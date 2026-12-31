@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace DuckBug\Tests\Unit\HttpClient;
 
 use DuckBug\HttpClient\HttpClient;
+use JsonSerializable;
 use PHPUnit\Framework\TestCase;
 use ReflectionException;
 use ReflectionMethod;
+use stdClass;
 
 /**
  * @internal
@@ -116,19 +118,142 @@ final class HttpClientEncodingTest extends TestCase
     }
 
     /**
+     * @throws ReflectionException
+     */
+    public function testPhp71Utf8FallbackSanitizesObjectsAndJsonSerializable(): void
+    {
+        $std = new stdClass();
+        $badProperty = "bad\xFFprop";
+        $std->{$badProperty} = "std\x80val";
+        $std->valid = 'Привет';
+        $std->empty = new stdClass();
+
+        $plainObject = new class() {
+            /** @var string */
+            public $message = "plain\x80msg";
+
+            /** @var string */
+            private $secret = "private\x80ignored";
+        };
+
+        $shared = new stdClass();
+        $shared->label = "shared\x80value";
+
+        $serializable = new class($std) implements JsonSerializable {
+            /** @var stdClass */
+            private $nested;
+
+            public function __construct(stdClass $nested)
+            {
+                $this->nested = $nested;
+            }
+
+            /**
+             * @return array<string, mixed>
+             */
+            public function jsonSerialize(): array
+            {
+                return [
+                    "json\xFFkey" => "json\x80val",
+                    'nested' => $this->nested,
+                    'scalar' => new class() implements JsonSerializable {
+                        public function jsonSerialize(): string
+                        {
+                            return "scalar\xF5str";
+                        }
+                    },
+                ];
+            }
+        };
+
+        $payload = [
+            'std' => $std,
+            'plain' => $plainObject,
+            'serializable' => $serializable,
+            'sharedFirst' => $shared,
+            'sharedSecond' => $shared,
+        ];
+
+        $sanitized = self::sanitizeUtf8($payload);
+        $encoded = json_encode($sanitized);
+
+        self::assertIsString($encoded);
+        self::assertSame(JSON_ERROR_NONE, json_last_error());
+        self::assertStringContainsString('"empty":{}', $encoded);
+
+        /** @var mixed $decoded */
+        $decoded = json_decode($encoded, true);
+        self::assertIsArray($decoded);
+        self::assertSame("std\xEF\xBF\xBDval", $decoded['std']["bad\xEF\xBF\xBDprop"]);
+        self::assertSame('Привет', $decoded['std']['valid']);
+        self::assertSame([], $decoded['std']['empty']);
+        self::assertSame("plain\xEF\xBF\xBDmsg", $decoded['plain']['message']);
+        self::assertArrayNotHasKey('secret', $decoded['plain']);
+        self::assertSame("json\xEF\xBF\xBDval", $decoded['serializable']["json\xEF\xBF\xBDkey"]);
+        self::assertSame("std\xEF\xBF\xBDval", $decoded['serializable']['nested']["bad\xEF\xBF\xBDprop"]);
+        self::assertSame("scalar\xEF\xBF\xBDstr", $decoded['serializable']['scalar']);
+        self::assertSame("shared\xEF\xBF\xBDvalue", $decoded['sharedFirst']['label']);
+        self::assertSame("shared\xEF\xBF\xBDvalue", $decoded['sharedSecond']['label']);
+
+        // Original objects must not be mutated.
+        self::assertSame("std\x80val", $std->{$badProperty});
+        self::assertSame("plain\x80msg", $plainObject->message);
+        self::assertSame("shared\x80value", $shared->label);
+
+        // End-to-end encodePayload also succeeds on the same payload.
+        $encodedViaPayload = self::encodePayload($payload);
+        self::assertIsString($encodedViaPayload);
+        self::assertSame(JSON_ERROR_NONE, json_last_error());
+    }
+
+    /**
+     * @throws ReflectionException
+     */
+    public function testPhp71Utf8FallbackGuardsAgainstCircularObjectReferences(): void
+    {
+        $cyclicStd = new stdClass();
+        $cyclicStd->message = "cyclic\x80std";
+        $cyclicStd->self = $cyclicStd;
+
+        $cyclicSerializable = new class() implements JsonSerializable {
+            /**
+             * @return array<string, mixed>
+             */
+            public function jsonSerialize(): array
+            {
+                return [
+                    'message' => "cyclic\x80json",
+                    'self' => $this,
+                ];
+            }
+        };
+
+        $sanitized = self::sanitizeUtf8([
+            'cyclicStd' => $cyclicStd,
+            'cyclicSerializable' => $cyclicSerializable,
+        ]);
+
+        self::assertInstanceOf(stdClass::class, $sanitized['cyclicStd']);
+        self::assertSame("cyclic\xEF\xBF\xBDstd", $sanitized['cyclicStd']->message);
+        self::assertSame($cyclicStd, $sanitized['cyclicStd']->self);
+        self::assertIsArray($sanitized['cyclicSerializable']);
+        self::assertSame("cyclic\xEF\xBF\xBDjson", $sanitized['cyclicSerializable']['message']);
+        self::assertSame($cyclicSerializable, $sanitized['cyclicSerializable']['self']);
+        self::assertFalse(self::encodePayload(['cyclicStd' => $cyclicStd]));
+    }
+
+    /**
      * @param array<array-key, mixed> $payload
      * @throws ReflectionException
-     * @return string|false
+     * @return false|string
      */
     private static function encodePayload(array $payload)
     {
         $method = new ReflectionMethod(HttpClient::class, 'encodePayload');
         $method->setAccessible(true);
 
-        /** @var string|false $result */
-        $result = $method->invoke(null, $payload);
-
-        return $result;
+        /** @var false|string */
+        return $method->invoke(null, $payload);
     }
 
     /**
@@ -141,9 +266,7 @@ final class HttpClientEncodingTest extends TestCase
         $method = new ReflectionMethod(HttpClient::class, 'sanitizeUtf8');
         $method->setAccessible(true);
 
-        /** @var array<array-key, mixed> $result */
-        $result = $method->invoke(null, $payload);
-
-        return $result;
+        /** @var array<array-key, mixed> */
+        return $method->invoke(null, $payload);
     }
 }

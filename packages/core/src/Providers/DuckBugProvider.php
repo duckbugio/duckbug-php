@@ -341,10 +341,8 @@ final class DuckBugProvider implements Provider, FlushableProvider
      */
     private function stripNullValues(array $payload): array
     {
-        /** @var array<string, mixed> $cleaned */
-        $cleaned = $this->stripNullValuesRecursive($payload);
-
-        return $cleaned;
+        /** @var array<string, mixed> */
+        return $this->stripNullValuesRecursive($payload);
     }
 
     /**
