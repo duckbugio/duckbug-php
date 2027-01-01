@@ -12,6 +12,7 @@ use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionException;
+use ReflectionMethod;
 
 /**
  * @internal
@@ -362,6 +363,18 @@ final class DuckBugProviderTest extends TestCase
 
         self::assertArrayNotHasKey('bodyParams', $sent);
         self::assertSame(['keep' => 'yes', 'emptyList' => []], $sent['context']);
+    }
+
+    public function testSplitsBatchesBeforeTheBodyLimit(): void
+    {
+        $split = new ReflectionMethod(DuckBugProvider::class, 'splitBatch');
+        $split->setAccessible(true);
+        $item = ['message' => str_repeat('x', 100)];
+        $twoItems = \strlen((string)json_encode([$item, $item])) + 1;
+
+        self::assertSame([[$item, $item], [$item]], $split->invoke(null, [$item, $item, $item], $twoItems));
+        self::assertSame([[$item], [$item]], $split->invoke(null, [$item, $item], 10), 'An oversized event is sent alone');
+        self::assertSame([], $split->invoke(null, [], 10));
     }
 
     /**
