@@ -1,6 +1,6 @@
 # Official DuckBug SDK for PHP
 
-Duck is a developer-focused SDK for capturing PHP errors and logs. It keeps one public capture API for application code, builds one canonical DuckBug event model in core, and can fan that event out to one or more providers.
+Duck is a developer-focused SDK for capturing PHP errors and logs and sending them to [DuckBug](https://duckbug.io/en/), where they become grouped [errors with their history](https://duckbug.io/en/error-tracking/). It keeps one public capture API for application code, builds one canonical DuckBug event model in core, and can fan that event out to one or more providers.
 
 ## 🚀 Quick Start
 
