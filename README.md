@@ -253,6 +253,14 @@ Install `duckbug/duckbug-symfony` (or use the full `duckbug/duckbug` package) an
 
 Install `duckbug/duckbug-laravel` (or use the full `duckbug/duckbug` package) and register `DuckBug\\Integrations\\Laravel\\DuckBugServiceProvider` after SDK bootstrapping to wire exception/shutdown capture.
 
+To log slow SQL queries, set the threshold in milliseconds in `config/duckbug.php`:
+
+```php
+return ['slow_query_ms' => 500];
+```
+
+A slower query is sent as a `WARN` log with its text, duration and connection name. Bound values are never sent, so keep them out of raw SQL.
+
 ### WordPress
 
 Install `duckbug/duckbug-wordpress` if you bootstrap WordPress through Composer, or use the standalone plugin artifact from releases for classic plugin installation.
