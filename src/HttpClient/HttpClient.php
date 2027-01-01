@@ -16,6 +16,12 @@ final class HttpClient implements HttpClientInterface
 
     private const STATUS_NOT_IMPLEMENTED = 501;
 
+    /**
+     * The longest Retry-After this client waits out. It is short because the
+     * client runs inside the request that produced the event.
+     */
+    private const MAX_RETRY_AFTER_SECONDS = 2;
+
     /** @var int */
     private $timeout;
 
@@ -27,6 +33,9 @@ final class HttpClient implements HttpClientInterface
 
     /** @var int */
     private $retryDelayMs;
+
+    /** @var int Retry-After of the last response in seconds, 0 when there was none. */
+    private $retryAfter = 0;
 
     public function __construct(
         int $timeout = 5,
@@ -71,7 +80,11 @@ final class HttpClient implements HttpClientInterface
                 return $result;
             }
 
-            $delay = $this->retryDelayMs * (int)2**($attempts - 1) * 1000;
+            if ($this->retryAfter > self::MAX_RETRY_AFTER_SECONDS) {
+                return $result;
+            }
+
+            $delay = max($this->retryDelayMs * (int)2**($attempts - 1) * 1000, $this->retryAfter * 1000000);
             /** @var positive-int $delay */
             usleep($delay);
         } while ($attempts < $maxAttempts);
@@ -82,7 +95,9 @@ final class HttpClient implements HttpClientInterface
     private function execute(string $url, string $body, int $attempts): TransportResult
     {
         $ch = curl_init($url);
+        $this->retryAfter = 0;
 
+        /** @psalm-suppress MissingClosureParamType The handle is a resource before PHP 8 and an object after. */
         curl_setopt_array($ch, [
             CURLOPT_POST            => true,
             CURLOPT_RETURNTRANSFER  => true,
@@ -90,6 +105,13 @@ final class HttpClient implements HttpClientInterface
             CURLOPT_POSTFIELDS      => $body,
             CURLOPT_TIMEOUT         => $this->timeout,
             CURLOPT_CONNECTTIMEOUT  => $this->connectionTimeout,
+            CURLOPT_HEADERFUNCTION  => function ($_handle, string $line): int {
+                if (stripos($line, 'Retry-After:') === 0) {
+                    $this->retryAfter = self::parseRetryAfter(substr($line, \strlen('Retry-After:')), time());
+                }
+
+                return \strlen($line);
+            },
         ]);
 
         $response = curl_exec($ch);
@@ -103,6 +125,26 @@ final class HttpClient implements HttpClientInterface
         }
 
         return new TransportResult($httpCode, \is_string($response) ? $response : '', null, $attempts);
+    }
+
+    /**
+     * Reads whole seconds or an HTTP date. 0 stands for a missing or unreadable
+     * value and leaves the client's own backoff in force.
+     */
+    private static function parseRetryAfter(string $value, int $now): int
+    {
+        $value = trim($value);
+        if ($value === '') {
+            return 0;
+        }
+
+        if (ctype_digit($value)) {
+            return min((int)$value, self::MAX_RETRY_AFTER_SECONDS + 1);
+        }
+
+        $time = preg_match('/^[a-z]{3,9},? /i', $value) === 1 ? strtotime($value) : false;
+
+        return $time === false ? 0 : max(0, $time - $now);
     }
 
     /**
@@ -157,10 +199,9 @@ final class HttpClient implements HttpClientInterface
      * http.Client.Do and duckbug-js as a rejected fetch promise; all three
      * retry it.
      *
-     * The 429 that DuckBug's rate limiter returns carries Retry-After, which
-     * this client does not read - the backoff in request() decides on its own.
-     * Honouring it is a separate change and has to land in all three SDKs
-     * together.
+     * Retry-After changes the delay, never this decision: request() waits at
+     * least that long, and stops at once when the wait is over
+     * MAX_RETRY_AFTER_SECONDS.
      */
     private static function isRetriable(TransportResult $result): bool
     {

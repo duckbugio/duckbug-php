@@ -18,6 +18,9 @@ use ReflectionMethod;
  */
 final class HttpClientRetryPolicyTest extends TestCase
 {
+    /** The major.minor of the shared policy this SDK implements. */
+    private const POLICY_VERSION = '1.0';
+
     public function testTransientServerFailuresAreRetried(): void
     {
         foreach ([500, 502, 503, 504] as $statusCode) {
@@ -88,6 +91,70 @@ final class HttpClientRetryPolicyTest extends TestCase
             self::isRetriable(new TransportResult(0, '', 'Connection timed out')),
             'A request that never reached the server must be retried'
         );
+    }
+
+    public function testDecisionMatchesSharedPolicy(): void
+    {
+        $policy = json_decode((string)file_get_contents(__DIR__ . '/../../../schemas/retry-policy.json'), true);
+        self::assertIsArray($policy);
+        self::assertSame(
+            self::POLICY_VERSION,
+            implode('.', \array_slice(explode('.', $policy['specVersion']), 0, 2)),
+            'The vendored retry policy is not the version this SDK implements'
+        );
+        self::assertNotEmpty($policy['cases']);
+        self::assertSame(
+            $policy['transportFailure']['retry'],
+            self::isRetriable(new TransportResult(0, '', 'Connection timed out'))
+        );
+
+        for ($status = 200; $status <= 599; ++$status) {
+            self::assertSame(
+                self::decide($policy['rules'], $status),
+                self::isRetriable(new TransportResult($status)),
+                sprintf('Status %d', $status)
+            );
+        }
+
+        foreach ($policy['cases'] as $case) {
+            self::assertSame(
+                $case['retry'],
+                self::isRetriable(new TransportResult($case['status'])),
+                sprintf('Case %d', $case['status'])
+            );
+        }
+    }
+
+    public function testRetryAfterIsParsed(): void
+    {
+        $method = new ReflectionMethod(HttpClient::class, 'parseRetryAfter');
+        $method->setAccessible(true);
+        $now = (int)strtotime('Fri, 01 Jan 2027 12:00:00 GMT');
+
+        foreach (['' => 0, 'soon' => 0, '-1' => 0, ' 1 ' => 1, 'Fri, 01 Jan 2027 12:00:02 GMT' => 2] as $value => $seconds) {
+            self::assertSame($seconds, $method->invoke(null, (string)$value, $now), (string)$value);
+        }
+
+        foreach (['3600', '99999999999999999999', 'Sat, 02 Jan 2027 12:00:00 GMT'] as $value) {
+            self::assertGreaterThan(2, $method->invoke(null, $value, $now), $value);
+        }
+    }
+
+    /** @param array<int, array<string, mixed>> $rules */
+    private static function decide(array $rules, int $status): bool
+    {
+        foreach ($rules as $rule) {
+            $match = $rule['match'];
+            if (
+                isset($match['always'])
+                || (isset($match['status']) && $match['status'] === $status)
+                || (isset($match['statusAtLeast']) && $status >= $match['statusAtLeast'])
+            ) {
+                return $rule['retry'];
+            }
+        }
+
+        self::fail(sprintf('No rule matches status %d', $status));
     }
 
     private static function isRetriable(TransportResult $result): bool

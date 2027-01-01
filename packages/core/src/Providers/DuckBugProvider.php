@@ -16,6 +16,9 @@ final class DuckBugProvider implements Provider, FlushableProvider
 {
     private const MAX_BATCH_SIZE = 1000;
 
+    /** Request body limit of the ingest API. A larger batch is refused as a whole. */
+    private const MAX_BATCH_BYTES = 16777216;
+
     private const OBJECT_FIELDS = [
         'sdk',
         'runtime',
@@ -294,7 +297,7 @@ final class DuckBugProvider implements Provider, FlushableProvider
         $items = $this->buffers[$type];
         $this->buffers[$type] = [];
 
-        foreach (array_chunk($items, self::MAX_BATCH_SIZE) as $chunk) {
+        foreach (self::splitBatch($items, self::MAX_BATCH_BYTES) as $chunk) {
             if (\count($chunk) === 1) {
                 $result = $this->client->send($this->dsn, $type, $chunk[0]);
                 $this->handleTransportResult($type, $chunk, $result);
@@ -304,6 +307,39 @@ final class DuckBugProvider implements Provider, FlushableProvider
             $result = $this->client->sendBatch($this->dsn, $type, $chunk);
             $this->handleTransportResult($type, $chunk, $result);
         }
+    }
+
+    /**
+     * Keeps every request within both ingest limits. An event that is over the
+     * size limit by itself is sent alone.
+     *
+     * @param array<int, array<string, mixed>> $items
+     * @return array<int, array<int, array<string, mixed>>>
+     */
+    private static function splitBatch(array $items, int $maxBytes): array
+    {
+        $flags = \defined('JSON_INVALID_UTF8_SUBSTITUTE') ? (int)\constant('JSON_INVALID_UTF8_SUBSTITUTE') : 0;
+        $chunks = [];
+        $chunk = [];
+        $bytes = 2;
+
+        foreach ($items as $item) {
+            $size = \strlen((string)json_encode($item, $flags)) + 1;
+            if ($chunk !== [] && (\count($chunk) >= self::MAX_BATCH_SIZE || $bytes + $size > $maxBytes)) {
+                $chunks[] = $chunk;
+                $chunk = [];
+                $bytes = 2;
+            }
+
+            $chunk[] = $item;
+            $bytes += $size;
+        }
+
+        if ($chunk !== []) {
+            $chunks[] = $chunk;
+        }
+
+        return $chunks;
     }
 
     /**
