@@ -350,3 +350,7 @@ The legacy module wires DuckBug through `hook_boot`, `hook_init` and `hook_watch
 ## 📄 License
 
 Licensed under the MIT license, see [LICENSE](LICENSE).
+
+## Releasing
+
+Push a version tag such as `0.2.0` on a commit of `main`. The `Release` workflow runs CI, creates the GitHub release, updates [Packagist](https://packagist.org/packages/duckbug/duckbug) and waits until the version is listed. It needs the `PACKAGIST_TOKEN` repository secret: the SAFE API token from the Packagist profile.
