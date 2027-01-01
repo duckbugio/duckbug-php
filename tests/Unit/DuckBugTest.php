@@ -16,6 +16,7 @@ use DuckBug\HttpClient\HttpClientInterface;
 use DuckBug\HttpClient\TransportResult;
 use DuckBug\Providers\DuckBugProvider;
 use Exception;
+use InvalidArgumentException;
 use JsonSerializable;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -872,6 +873,15 @@ final class DuckBugTest extends TestCase
         ]);
         $duck->log('FATAL', 'disabled fatal');
         self::assertNull($fatalProvider->event);
+    }
+
+    public function testWakeRejectsAnythingButProviderSetups(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('element "0" is stdClass');
+
+        /** @psalm-suppress InvalidArgument */
+        Duck::wake([new stdClass()]);
     }
 
     private function isExceptionArgsIgnored(): bool

@@ -6,6 +6,7 @@ namespace DuckBug\Core;
 
 use DuckBug\Pond;
 use ErrorException;
+use InvalidArgumentException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LoggerTrait;
 use ReflectionFunction;
@@ -30,6 +31,18 @@ final class Client implements LoggerInterface
      */
     public function __construct(array $setups = [], ?Scope $scope = null, ?Pond $pond = null)
     {
+        /** @var mixed $setup */
+        foreach ($setups as $key => $setup) {
+            if (!$setup instanceof ProviderSetup) {
+                throw new InvalidArgumentException(sprintf(
+                    'Duck::wake() expects a list of %s, element "%s" is %s.',
+                    ProviderSetup::class,
+                    (string)$key,
+                    \is_object($setup) ? \get_class($setup) : \gettype($setup)
+                ));
+            }
+        }
+
         $this->setups = $setups;
         $this->scope = $scope ?: new Scope();
         $this->pond = $pond ?: Pond::ripple();
